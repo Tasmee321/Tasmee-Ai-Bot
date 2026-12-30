@@ -597,6 +597,17 @@ async function startBot() {
     }
     isReconnecting = true;
 
+    // Retire the previous socket before creating a new one. A socket that is
+    // still tearing down can emit a late "close" after the next one is up, and
+    // its handler would then schedule yet another startBot() on top of the
+    // live connection — the conflict loop that gets both sockets kicked.
+    if (sockRef) {
+        const stale = sockRef;
+        sockRef = null;
+        try { stale.ev.removeAllListeners(); } catch {}
+        try { stale.end(undefined); } catch {}
+    }
+
     restoreSessionFromEnv();
 
     const { state, saveCreds } = await useMultiFileAuthState(SESSION_FOLDER);
@@ -617,7 +628,11 @@ async function startBot() {
         }).catch(() => {});
     });
 
-    if (!sock.authState.creds.registered) {
+    // Baileys 7.x only sets creds.registered = true on the pairing-code path.
+    // A QR-linked session keeps registered:false but carries creds.me.id, so
+    // either one means this session is already linked.
+    const isLinked = Boolean(sock.authState.creds.registered || sock.authState.creds.me?.id);
+    if (!isLinked) {
         if (process.stdin.isTTY) {
             const phoneNumber = await question(
                 "Apna WhatsApp number likhein (country code ke sath, e.g. 923001234567): "
@@ -641,6 +656,9 @@ async function startBot() {
     sock.ev.on("creds.update", saveCreds);
 
     sock.ev.on("connection.update", (update) => {
+        // Late event from a socket that has already been replaced — ignore it,
+        // otherwise its "close" would schedule a second startBot().
+        if (sockRef !== sock) return;
         const { connection, lastDisconnect, qr } = update;
 
         if (qr) {
@@ -707,6 +725,7 @@ async function startBot() {
     const chatMessageQueues = new Map();
 
     sock.ev.on("messages.upsert", ({ messages }) => {
+        if (sockRef !== sock) return; // stale socket — the live one handles messages
         const msg = messages[0];
         if (!msg.message) return;
 
@@ -1259,6 +1278,7 @@ async function startBot() {
     // Welcome / Goodbye messages
     // ============================================
     sock.ev.on("group-participants.update", async (update) => {
+        if (sockRef !== sock) return;
         if (config.WELCOME !== "true" && config.WELCOME !== true) return;
 
         const groupMeta = await sock.groupMetadata(update.id).catch(() => null);
@@ -1289,6 +1309,7 @@ async function startBot() {
     // Anti-Call - reject incoming calls if enabled
     // ============================================
     sock.ev.on("call", async (calls) => {
+        if (sockRef !== sock) return;
         if (config.ANTI_CALL !== "true" && config.ANTI_CALL !== true) return;
         for (const call of calls) {
             const callerJid = call.from;
@@ -1305,6 +1326,7 @@ async function startBot() {
     // Admin Action notifications (promote/demote)
     // ============================================
     sock.ev.on("group-participants.update", async (update) => {
+        if (sockRef !== sock) return;
         if (config.ADMIN_ACTION === "true" || config.ADMIN_ACTION === true) {
             if (update.action === "promote" || update.action === "demote") {
                 const names = update.participants.map((p) => p.split("@")[0]).join(", ");
@@ -1351,7 +1373,7 @@ http.createServer(async (req, res) => {
             res.writeHead(200, { "Content-Type": "text/plain" });
             return res.end("Bot is still starting up, refresh this page in a few seconds.");
         }
-        if (sockRef.authState.creds.registered) {
+        if (sockRef.authState.creds.registered || sockRef.authState.creds.me?.id) {
             res.writeHead(200, { "Content-Type": "text/plain" });
             return res.end("Already linked to WhatsApp. Visit /session to get your SESSION_ID.");
         }
@@ -1375,7 +1397,7 @@ http.createServer(async (req, res) => {
             res.writeHead(200, { "Content-Type": "text/plain" });
             return res.end("Bot is still starting up, refresh this page in a few seconds.");
         }
-        if (sockRef.authState.creds.registered) {
+        if (sockRef.authState.creds.registered || sockRef.authState.creds.me?.id) {
             res.writeHead(200, { "Content-Type": "text/plain" });
             return res.end("Already linked to WhatsApp. Visit /session to get your SESSION_ID.");
         }
@@ -1396,7 +1418,8 @@ http.createServer(async (req, res) => {
 
     if (BOOTSTRAP_MODE && url.pathname === "/session") {
         const credsPath = path.join(SESSION_FOLDER, "creds.json");
-        if (!sockRef || !sockRef.authState.creds.registered || !fs.existsSync(credsPath)) {
+        const linked = sockRef && (sockRef.authState.creds.registered || sockRef.authState.creds.me?.id);
+        if (!linked || !fs.existsSync(credsPath)) {
             res.writeHead(200, { "Content-Type": "text/plain" });
             return res.end("Not linked yet. Visit /pair first and complete linking in WhatsApp.");
         }
@@ -1416,6 +1439,17 @@ http.createServer(async (req, res) => {
         console.log("ℹ️  No SESSION_ID set — visit /qr (scan) or /pair (code) on this server's URL to link WhatsApp from a browser.");
     }
 });
+
+// Hostinger's Node supervisor stops the app after 300s with no HTTP request
+// ("lsnode: no request in 300 seconds, exit."). The hPanel cron pings every
+// 2 minutes from outside; this local ping is the second line of defence for
+// when the cron is paused or late.
+const KEEPALIVE_INTERVAL_MS = 2 * 60 * 1000;
+setInterval(() => {
+    const req = http.get({ host: "127.0.0.1", port: PORT, path: "/", timeout: 10000 }, (res) => res.resume());
+    req.on("timeout", () => req.destroy());
+    req.on("error", () => {});
+}, KEEPALIVE_INTERVAL_MS).unref();
 
 startBot();
 
