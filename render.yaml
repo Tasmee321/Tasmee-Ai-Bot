@@ -1,0 +1,35 @@
+# render.yaml — Render Blueprint (free-plan fallback) for Tasmee-Ai-Bot
+# Owner: Tasmee Ul Hasnain
+# Usage: Render Dashboard -> New -> Blueprint -> pick Tasmee321/Tasmee-Ai-Bot
+# Free-plan notes:
+#   - Render spins a free web service down after 15 min without inbound HTTP.
+#     Ping https://<service>.onrender.com/ every 5-10 min (UptimeRobot / cron-job.org).
+#   - No persistent disk on free: paste the /session value into SESSION_ID so the
+#     WhatsApp link survives restarts/redeploys.
+#   - 512 MB RAM: set GROQ_API_KEY for fast Whisper STT instead of local Whisper.
+#   - Do NOT set PORT here: Render injects PORT=10000 and index.js binds to it.
+services:
+  - type: web
+    name: tasmee-ai-bot
+    runtime: docker
+    plan: free
+    region: singapore
+    healthCheckPath: /
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: AGENTROUTER_API_KEY
+        sync: false
+      - key: DEEPSEEK_MODEL
+        value: deepseek-v4.1-flash
+      - key: OWNER_NAME
+        value: Tasmee Ul Hasnain
+      - key: OWNER_NUMBER
+        value: 923423899407
+      - key: SESSION_ID
+        sync: false
+      - key: LINK_TOKEN
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false

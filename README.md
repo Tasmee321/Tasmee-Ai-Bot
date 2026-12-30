@@ -154,6 +154,20 @@ yt-dlp updates itself on every bot start and once every 24 hours. To force it: `
 
 ---
 
+## Render free plan (fallback when no Hostinger VPS)
+
+Use this only when a Hostinger VPS is not available. Render runs the same `Dockerfile` (ffmpeg + yt-dlp + fonts included).
+
+1. Push this repo to GitHub (`main`).
+2. Render Dashboard → **New → Blueprint** → select `Tasmee321/Tasmee-Ai-Bot` → Apply. `render.yaml` creates the `tasmee-ai-bot` web service on the **free** plan, Docker runtime, region Singapore, health check `/`.
+3. Fill the `sync: false` env vars in Render: `AGENTROUTER_API_KEY` (required), `SESSION_ID` (after linking), `LINK_TOKEN` (optional), `GROQ_API_KEY` (recommended — free 512 MB RAM is tight for local Whisper).
+4. First boot: open `https://<service>.onrender.com/pair?number=923423899407` (or `/qr`) and link WhatsApp, then open `/session` and paste the value into `SESSION_ID` → redeploy.
+5. Keep-alive: Render free spins down after **15 min without inbound HTTP**. Create a free monitor on UptimeRobot / cron-job.org pinging `https://<service>.onrender.com/` every **5 min** (the bot answers `200 Tasmee-Ai-Bot is running.`).
+
+Free-plan limits to know: 750 instance-hours/month, 512 MB RAM, no persistent disk (session lives in `SESSION_ID`; `data/memory.json` and the Whisper model cache reset on restart), and the service sleeps without the keep-alive ping. If WhatsApp shows the bot offline, open the service URL once to wake it.
+
+---
+
 ## How it behaves
 
 ### Normal chat (no prefix)
