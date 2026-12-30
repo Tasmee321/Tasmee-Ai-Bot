@@ -107,7 +107,7 @@ const DEFAULT_COMMAND_REACT = "✅"; // used for commands not listed above
 // In-memory store for antidelete feature (keeps last 500 messages)
 const messageStore = new Map();
 // Per-sender cooldown for AI auto-chat replies — stops one chatty user/group
-// from burning the whole day's Groq token budget by themselves.
+// from burning the whole day's AgentRouter token budget by themselves.
 const aiCooldown = new Map();
 const AI_COOLDOWN_MS = 8000;
 
@@ -216,6 +216,18 @@ function isWeatherRequest(text) {
     return WEATHER_TOPIC_REGEX.test(text) && WEATHER_QUESTION_REGEX.test(text);
 }
 
+// Natural-language "menu" asks — no dot prefix needed. "menu", "menu bhejo",
+// "commands batao", "kya kya kar sakte ho", "what can you do" etc. all fire
+// the real .menu command so the sender gets the same full list.
+const MENU_WORD_REGEX =
+    /^(?:please\s+|plz\s+|bro\s+|bhai\s+|yaar\s+)?(?:menu|help|commands?|command\s*list)(?:\s+(?:bhejo|bhej\s*do|dikhao|dikha\s*do|show|send|batao|btao|do|kro|karo))?[\s.!?]*$/i;
+const MENU_CAPABILITY_REGEX =
+    /\b(kya\s*kya\s*kar\s*sakte|kya\s*kar\s*sakte\s*ho|kya\s*kya\s*hai|tumhare\s+paas\s+kya\s+kya|kaunse\s+commands|konsi\s+commands|list\s+of\s+commands|what\s+can\s+you\s+do|what\s+are\s+your\s+commands)\b/i;
+function isMenuRequest(text) {
+    const t = String(text || "").trim();
+    return MENU_WORD_REGEX.test(t) || MENU_CAPABILITY_REGEX.test(t);
+}
+
 // ============================================
 // Guard for the pending song/TTS/image "what exactly do you want?" follow-up
 // flows below. Without this, ANY next message from the user — even an
@@ -317,7 +329,7 @@ for (const command of commandList) {
 console.log(`✅ Loaded ${commandList.length} command(s), ${commands.size} total with aliases.`);
 
 // ============================================
-// Restore session from SESSION_ID env var (for server deployments like Render)
+// Restore session from SESSION_ID env var (for server deployments like Hostinger VPS)
 // If a SESSION_ID is provided and no local session/creds.json exists yet,
 // decode it and write it into the session folder so useMultiFileAuthState
 // picks it up automatically — no interactive pairing needed.
@@ -477,12 +489,12 @@ async function getAiReply(text, from, sock, msg) {
     const hasGroqKey = groq.getKeys().length > 0;
     if (!geminiKey && !hasGroqKey) return null;
 
-    // When the Groq tool-calling path will be used below, the AI already
+    // When the AgentRouter tool-calling path will be used below, the AI already
     // has a real `web_search` tool it can call itself when it decides a
     // question genuinely needs live info — so we skip the blunt keyword-regex
     // auto-search here to stop it firing on ordinary chat messages that
     // happen to contain words like "abhi", "kal", "update", etc. Only the
-    // no-tool-calling paths (Gemini, or Groq without a live sock/msg) still
+    // no-tool-calling paths (Gemini, or AgentRouter without a live sock/msg) still
     // need this proactive injection since they have no other way to search.
     const willUseToolCalling = hasGroqKey && !!sock && !!msg;
 
@@ -503,7 +515,7 @@ async function getAiReply(text, from, sock, msg) {
     let answer = null;
     try {
         if (hasGroqKey && sock && msg) {
-            // Groq path: supports tool-calling, so the AI can actually
+            // AgentRouter path: supports tool-calling, so the AI can actually
             // trigger real commands (download, image, weather, etc.).
             answer = await commandsModule.chatWithTools(sock, {
                 from,
@@ -535,7 +547,7 @@ async function getAiReply(text, from, sock, msg) {
             answer = data?.candidates?.[0]?.content?.parts?.[0]?.text;
         } else if (hasGroqKey) {
             const data = await groq.groqChatWithFallback({
-                model: "llama-3.3-70b-versatile",
+                model: (typeof config !== "undefined" && config.DEEPSEEK_MODEL) || "deepseek-v4.1-flash",
                 messages: [
                     { role: "system", content: systemPrompt || "You are a helpful assistant." },
                     ...history,
@@ -559,21 +571,16 @@ async function getAiReply(text, from, sock, msg) {
 }
 
 // ============================================
-// Speech-to-text for incoming voice notes, via Groq's Whisper endpoint
-// (same API key already used for the .ai / auto-chat text feature).
-// Returns the transcribed text, or null if it couldn't be transcribed.
+// Speech-to-text for incoming voice notes.
+// AgentRouter has no audio transcription endpoint, so lib/stt.js runs the
+// chain: Groq Whisper key (optional) -> OpenAI Whisper key (optional) ->
+// local Whisper via @huggingface/transformers + ffmpeg (no key needed).
+// Returns the transcribed text, or null if every path failed.
 // ============================================
 async function transcribeVoice(buffer) {
-    if (groq.getKeys().length === 0) return null;
-
     try {
-        const data = await groq.groqTranscribe(() => {
-            const form = new FormData();
-            form.append("file", new Blob([buffer], { type: "audio/ogg" }), "voice.ogg");
-            form.append("model", "whisper-large-v3-turbo");
-            return form;
-        });
-        return data?.text?.trim() || null;
+        const stt = require("./lib/stt");
+        return await stt.transcribe(buffer);
     } catch (err) {
         console.log("Transcription error:", err.message);
         return null;
@@ -606,7 +613,7 @@ async function startBot() {
     groq.onAllKeysFailed(async (err) => {
         const ownerJid = (config.OWNER_NUMBER || "").replace(/[^0-9]/g, "") + "@s.whatsapp.net";
         await sock.sendMessage(ownerJid, {
-            text: `⚠️ *AI keys exhaust ho gayi hain!*\n\nSaari Groq API keys ne apni limit khatam kar di hai — AI features (\`.ai\`, auto-chat, \`.search\`) abhi kaam nahi karenge jab tak limit reset na ho.\n\nError: ${err.message}`,
+            text: `⚠️ *AI keys exhaust ho gayi hain!*\n\nSaari AgentRouter (DeepSeek V4.1 Flash) API keys ne apni limit khatam kar di hai — AI features (\`.ai\`, auto-chat, \`.search\`) abhi kaam nahi karenge jab tak limit reset na ho ya nayi key na lag jaye.\n\nError: ${err.message}`,
         }).catch(() => {});
     });
 
@@ -619,13 +626,14 @@ async function startBot() {
             console.log(`\nYeh raha aapka Pairing Code: ${code}\n`);
             console.log("WhatsApp > Linked Devices > Link with phone number > yeh code enter karein.\n");
         } else {
-            // No interactive terminal (e.g. Render) and no valid SESSION_ID.
-            // Don't exit — the /pair and /session HTTP routes (see below) let
-            // you complete pairing from a browser instead.
+            // No interactive terminal (PM2, systemd, Docker) and no valid
+            // SESSION_ID. Don't exit — the /qr, /pair and /session HTTP
+            // routes (see below) let you complete linking from a browser.
             console.log(
                 "❌ No valid session found and no interactive terminal available.\n" +
-                "Open <your-render-url>/qr in a browser to scan a QR code, " +
-                "or /pair for a pairing code, or set a SESSION_ID environment variable and restart."
+                "Open http://<host>:<PORT>/qr in a browser to scan a QR code, " +
+                "or /pair?number=923423899407 for a pairing code, " +
+                "or set a SESSION_ID environment variable and restart."
             );
         }
     }
@@ -813,6 +821,25 @@ async function startBot() {
             msg.message.videoMessage?.caption ||
             "";
 
+        // Meta-AI style group behaviour: in a group the assistant only speaks
+        // when it is actually addressed — @mentioned, replied to, or called
+        // by name — so it never spams normal group chatter. In private chats
+        // every message is addressed to the bot.
+        const botNumber = String(sock.user?.id || "").split(":")[0].split("@")[0];
+        const sameBotNumber = (jid) =>
+            !!botNumber && String(jid || "").split("@")[0].split(":")[0] === botNumber;
+        const ctxInfo =
+            msg.message.extendedTextMessage?.contextInfo ||
+            msg.message.imageMessage?.contextInfo ||
+            msg.message.videoMessage?.contextInfo ||
+            {};
+        const mentionedInGroup = (ctxInfo.mentionedJid || []).some(sameBotNumber);
+        const repliedToBotInGroup = sameBotNumber(ctxInfo.participant);
+        const calledByNameInGroup =
+            /\b(tasmee\s*ai|tasmee\s*bot|ai\s*assistant)\b/i.test(text) && text.trim().length > 0;
+        const addressedToBot = isGroup && (mentionedInGroup || repliedToBotInGroup || calledByNameInGroup);
+        const canConverse = !isGroup || addressedToBot;
+
         // Commands require the prefix (e.g. "."). Anything without it falls
         // through to natural-language detection / AI auto-chat below.
 
@@ -891,16 +918,22 @@ async function startBot() {
 
                 const answer = await getAiReply(transcript, from, sock, msg);
                 if (answer) {
-                    await sock.sendPresenceUpdate("composing", from).catch(() => {});
-                    await new Promise((r) => setTimeout(r, 5000));
-                    await sock.sendMessage(from, { text: answer }, { quoted: msg });
-                    // Bonus: also reply with a spoken voice note, best-effort.
+                    // Voice in -> voice out. Synthesize the answer and send it
+                    // as a PTT voice note first; only fall back to text when
+                    // TTS fails (e.g. ffmpeg missing on the host).
+                    await sock.sendPresenceUpdate("recording", from).catch(() => {});
+                    let sentAsVoice = false;
                     try {
                         const commandsModule = require("./commands");
                         const oggBuffer = await commandsModule.synthesizeSpeech(answer);
-                        await sock.sendMessage(from, { audio: oggBuffer, mimetype: "audio/ogg; codecs=opus", ptt: true });
+                        await sock.sendMessage(from, { audio: oggBuffer, mimetype: "audio/ogg; codecs=opus", ptt: true }, { quoted: msg });
+                        sentAsVoice = true;
                     } catch (err) {
                         console.log("Voice reply synth skipped:", err.message);
+                    }
+                    if (!sentAsVoice) {
+                        await sock.sendPresenceUpdate("composing", from).catch(() => {});
+                        await sock.sendMessage(from, { text: answer }, { quoted: msg });
                     }
                 }
             } catch (err) {
@@ -1045,11 +1078,29 @@ async function startBot() {
                 // else: unrelated reply — pending cleared, fall through to normal handling
             }
 
+            // Natural "menu" / "help" / "kya kya kar sakte ho" -> send the
+            // real .menu list instead of letting the AI summarize it.
+            if (canConverse && !msg.key.fromMe && text.trim() && isMenuRequest(text)) {
+                const menuCmd = commands.get("menu") || commands.get("help");
+                if (menuCmd) {
+                    await menuCmd.execute(sock, {
+                        from,
+                        isGroup,
+                        args: [],
+                        text,
+                        msg,
+                        config,
+                        allCommands: commandList,
+                    });
+                    return;
+                }
+            }
+
             // Urgent-contact shortcut: if the user is privately asking to
             // reach the owner directly / urgently, skip the AI reply and
             // hand out the personal number right away.
             if (
-                !isGroup &&
+                canConverse &&
                 !msg.key.fromMe &&
                 text.trim() &&
                 URGENT_CONTACT_REGEX.test(text)
@@ -1069,7 +1120,7 @@ async function startBot() {
             // download moonrise"), skip asking and search directly. Only
             // ask "which one?" when nothing usable is left after stripping
             // the trigger words.
-            if (!isGroup && !msg.key.fromMe && text.trim() && isDownloadRequest(text)) {
+            if (canConverse && !msg.key.fromMe && text.trim() && isDownloadRequest(text)) {
                 const explicitVideo = /\bvideo\b/i.test(text);
                 const extractedQuery = extractDownloadQuery(text);
                 if (extractedQuery.length >= 2) {
@@ -1094,7 +1145,7 @@ async function startBot() {
             // Natural "voice note bana do" style request — ask for the
             // text, then actually generate it (handled by the
             // pendingTTSRequest check above).
-            if (!isGroup && !msg.key.fromMe && text.trim() && isTtsRequest(text)) {
+            if (canConverse && !msg.key.fromMe && text.trim() && isTtsRequest(text)) {
                 setPending(pendingTTSRequest, from);
                 await sock.sendMessage(from, {
                     text: preferEnglishReply(text)
@@ -1107,7 +1158,7 @@ async function startBot() {
             // Natural "image bana do" / "picture chahiye" style request —
             // ask what kind of image, then actually generate it (handled by
             // the pendingImg check above).
-            if (!isGroup && !msg.key.fromMe && text.trim() && isImageRequest(text)) {
+            if (canConverse && !msg.key.fromMe && text.trim() && isImageRequest(text)) {
                 commandList.pendingImage.set(from, Date.now());
                 setTimeout(() => {
                     const ts = commandList.pendingImage.get(from);
@@ -1123,7 +1174,7 @@ async function startBot() {
 
             // Natural "mausam kaisa hai" / "weather kya hai" style request —
             // runs the real .weather command directly.
-            if (!isGroup && !msg.key.fromMe && text.trim() && isWeatherRequest(text)) {
+            if (canConverse && !msg.key.fromMe && text.trim() && isWeatherRequest(text)) {
                 const weatherCmd = commands.get("weather");
                 if (weatherCmd) {
                     const cityMatch = text.match(/\b(?:mausam|weather|temperature)\b\s*(?:of|mein|ka|main)?\s*([a-zA-Z\u0600-\u06FF]{2,30})?/i);
@@ -1140,7 +1191,7 @@ async function startBot() {
             // already tells the model itself to mention .menu for downloads
             // and to hand out the owner's number only if directly asked/urgent.
             if (
-                !isGroup &&
+                canConverse &&
                 !msg.key.fromMe &&
                 text.trim() &&
                 (config.CHATBOT === "on" || config.CHATBOT === "true" || config.CHATBOT === true)
@@ -1152,7 +1203,7 @@ async function startBot() {
                 const answer = await getAiReply(text, from, sock, msg);
                 if (answer) {
                     await sock.sendPresenceUpdate("composing", from).catch(() => {});
-                    await new Promise((r) => setTimeout(r, 5000));
+                    await new Promise((r) => setTimeout(r, 800));
                     await sock.sendMessage(from, { text: answer }, { quoted: msg });
                 }
             }
@@ -1268,16 +1319,17 @@ async function startBot() {
 }
 
 // ============================================
-// Minimal HTTP server for platforms (e.g. Render Web Service) that require
-// the app to bind to a port and respond to health checks. Harmless locally.
+// Minimal HTTP server bound to PORT (Hostinger VPS / Docker / PM2) for
+// health checks and browser-based WhatsApp linking.
 //
-// Bonus: when no SESSION_ID env var is set yet (first-time server deploy,
-// "bootstrap mode"), this also exposes two convenience routes so you can
-// pair without an interactive terminal:
-//   /pair    -> get a pairing code for config.OWNER_NUMBER
-//   /session -> once linked, get the SESSION_ID string to save in Render
-// These routes automatically stop responding once SESSION_ID is set, so
-// there's no lingering exposure after initial setup.
+// When no SESSION_ID env var is set yet ("bootstrap mode"), these routes
+// let you link the bot without an interactive terminal:
+//   /qr                     -> live QR code (scan from WhatsApp > Linked Devices)
+//   /pair?number=9234...    -> pairing code for that number
+//   /session                -> once linked, the SESSION_ID string to save in .env
+// They stop responding once SESSION_ID is set, so nothing stays exposed.
+// Optional LINK_TOKEN env var: when set, these three routes require
+// ?token=<LINK_TOKEN> — recommended on a public VPS IP.
 // ============================================
 const http = require("http");
 const PORT = process.env.PORT || 9090;
@@ -1285,6 +1337,14 @@ const BOOTSTRAP_MODE = !(config.SESSION_ID || process.env.SESSION_ID);
 
 http.createServer(async (req, res) => {
     const url = new URL(req.url, `http://${req.headers.host}`);
+
+    const linkToken = process.env.LINK_TOKEN || "";
+    if (BOOTSTRAP_MODE && ["/qr", "/pair", "/session"].includes(url.pathname) && linkToken) {
+        if (url.searchParams.get("token") !== linkToken) {
+            res.writeHead(403, { "Content-Type": "text/plain" });
+            return res.end("Forbidden: add ?token=<LINK_TOKEN> to the URL.");
+        }
+    }
 
     if (BOOTSTRAP_MODE && url.pathname === "/qr") {
         if (!sockRef) {
@@ -1326,7 +1386,7 @@ http.createServer(async (req, res) => {
             return res.end(
                 `Pairing code for ${number}: ${code}\n\n` +
                 `Open WhatsApp > Linked Devices > Link with phone number > enter this code.\n` +
-                `Once linked, visit /session to get your SESSION_ID for Render.`
+                `Once linked, visit /session to get your SESSION_ID for Hostinger .env.`
             );
         } catch (err) {
             res.writeHead(500, { "Content-Type": "text/plain" });
@@ -1344,7 +1404,7 @@ http.createServer(async (req, res) => {
         const sessionId = Buffer.from(raw, "utf-8").toString("base64");
         res.writeHead(200, { "Content-Type": "text/plain" });
         return res.end(
-            `Copy this value into Render's SESSION_ID environment variable, then redeploy:\n\n${sessionId}\n`
+            `Copy this value into SESSION_ID in your Hostinger .env file, then run: pm2 restart Tasmee-Ai-Bot\n\n${sessionId}\n`
         );
     }
 
@@ -1370,15 +1430,19 @@ startBot();
 // on a long-running server.
 // ============================================
 function updateYtDlp() {
+    // Windows dev boxes: yt-dlp is optional and self-update is skipped.
+    if (process.platform === "win32") return;
     const { spawn } = require("child_process");
-    const proc = spawn("/usr/local/bin/yt-dlp", ["-U"]);
+    const proc = spawn(config.YTDLP_PATH || "/usr/local/bin/yt-dlp", ["-U"]);
     let out = "";
     proc.stdout.on("data", (d) => (out += d.toString()));
     proc.stderr.on("data", (d) => (out += d.toString()));
     proc.on("close", () => {
         console.log("🔄 yt-dlp self-update check:", out.trim().split("\n").pop());
     });
-    proc.on("error", () => {}); // binary not found — silently skip, downloadYt will surface it if actually used
+    proc.on("error", (err) => {
+        console.log("⚠️ yt-dlp self-update skipped:", err.message);
+    });
 }
 updateYtDlp();
 setInterval(updateYtDlp, 24 * 60 * 60 * 1000);

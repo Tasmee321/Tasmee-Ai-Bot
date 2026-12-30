@@ -1,10 +1,16 @@
 node_modules
-   npm-debug.log
-   session/
-   auth_info*/
-   *.session
-   .env
-   .env.*
-   .git
-   .gitignore
-   *.log
+npm-debug.log
+session/
+session_backups/
+auth_info*/
+*.session
+.env
+.env.*
+!.env.example
+config.env
+.git
+.gitignore
+*.log
+data/memory.json
+data/models/
+cookies.txt

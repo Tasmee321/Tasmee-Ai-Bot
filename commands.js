@@ -7,6 +7,7 @@ const { downloadMediaMessage } = require("@whiskeysockets/baileys");
 const sharp = require("sharp");
 const fs = require("fs");
 const path = require("path");
+const config = require("./config");
 const memory = require("./lib/memory");
 const groq = require("./lib/groq");
 const { setConfig: persistConfig } = require("./lib/configdb");
@@ -48,15 +49,44 @@ function getTargetDocumentMessage(msg) {
     return targetMsg;
 }
 
+// pdf-parse v1 exported a callable function; v2 (installed here) exports a
+// PDFParse class. Support both so an older lockfile still works.
 async function extractPdfText(buffer) {
-    let pdfParse;
+    let mod;
     try {
-        pdfParse = require("pdf-parse");
+        mod = require("pdf-parse");
     } catch {
         throw new Error("PDF support install nahi hui — server par 'npm install' chala kar 'pm2 restart' karein.");
     }
-    const data = await pdfParse(buffer);
-    return data.text || "";
+    if (typeof mod === "function") {
+        const data = await mod(buffer);
+        return data.text || "";
+    }
+    const { PDFParse } = mod;
+    if (typeof PDFParse !== "function") throw new Error("pdf-parse ka unsupported version install hai.");
+    const parser = new PDFParse({ data: buffer });
+    try {
+        const result = await parser.getText();
+        return result?.text || "";
+    } finally {
+        await parser.destroy().catch(() => {});
+    }
+}
+
+// YouTube cookies are optional. A missing or empty cookies.txt used to make
+// every yt-dlp call fail with "cookies file not found", so only pass
+// --cookies when the file actually exists and has content.
+function hasCookiesFile() {
+    try {
+        const p = config.COOKIES_PATH || path.join(__dirname, "cookies.txt");
+        return fs.existsSync(p) && fs.statSync(p).size > 0;
+    } catch {
+        return false;
+    }
+}
+
+function getYtDlpPath() {
+    return config.YTDLP_PATH || (process.platform === "win32" ? "yt-dlp" : "/usr/local/bin/yt-dlp");
 }
 
 // Guesses which Google Translate TTS voice to use from the text itself, so
@@ -109,7 +139,7 @@ async function synthesizeSpeech(text, langOverride) {
     fs.writeFileSync(listPath, chunkPaths.map((p) => `file '${p}'`).join("\n"));
 
     await new Promise((resolve, reject) => {
-        const proc = spawn("ffmpeg", ["-y", "-f", "concat", "-safe", "0", "-i", listPath, "-c", "copy", mergedPath]);
+        const proc = spawn(config.FFMPEG_PATH || "ffmpeg", ["-y", "-f", "concat", "-safe", "0", "-i", listPath, "-c", "copy", mergedPath]);
         let stderr = "";
         proc.stderr.on("data", (d) => (stderr += d.toString()));
         proc.on("error", (err) => reject(new Error(`ffmpeg failed: ${err.message}`)));
@@ -118,7 +148,7 @@ async function synthesizeSpeech(text, langOverride) {
 
     const outPath = path.join(tmpDir, `${jobId}.ogg`);
     await new Promise((resolve, reject) => {
-        const proc = spawn("ffmpeg", ["-y", "-i", mergedPath, "-c:a", "libopus", "-ar", "48000", "-ac", "1", outPath]);
+        const proc = spawn(config.FFMPEG_PATH || "ffmpeg", ["-y", "-i", mergedPath, "-c:a", "libopus", "-ar", "48000", "-ac", "1", outPath]);
         let stderr = "";
         proc.stderr.on("data", (d) => (stderr += d.toString()));
         proc.on("error", (err) => reject(new Error(`ffmpeg failed: ${err.message}`)));
@@ -382,7 +412,7 @@ function buildYtdlpArgs({ format, outTemplate, wantsVideo, target, useCookies, p
     ];
 
     if (useCookies) {
-        args.push("--cookies", path.join(__dirname, "cookies.txt"));
+        if (hasCookiesFile()) args.push("--cookies", config.COOKIES_PATH || path.join(__dirname, "cookies.txt"));
     }
 
     // Yahan hum STRICTLY web aur mweb ko skip kar rahe hain (jab skipWebClients
@@ -407,7 +437,7 @@ function buildYtdlpArgs({ format, outTemplate, wantsVideo, target, useCookies, p
 function runYtDlpOnce(args) {
     const { spawn } = require("child_process");
     return new Promise((resolve, reject) => {
-        const proc = spawn("/usr/local/bin/yt-dlp", args, { env: process.env });
+        const proc = spawn(getYtDlpPath(), args, { env: process.env });
         let stderr = "";
         proc.stderr.on("data", (d) => (stderr += d.toString()));
         proc.on("error", (err) => reject(new Error(`yt-dlp error: ${err.message}`)));
@@ -508,7 +538,7 @@ async function searchYoutubeTop5(query) {
             "--no-warnings",
             "--skip-download",
         ];
-        const proc = spawn("/usr/local/bin/yt-dlp", args, { env: process.env });
+        const proc = spawn(getYtDlpPath(), args, { env: process.env });
         let out = "";
         let err = "";
         proc.stdout.on("data", (d) => (out += d.toString()));
@@ -591,7 +621,8 @@ async function startYtFlow(sock, { from, msg, query, wantsVideo, config }) {
 // AI tool-use: lets the .ai command / normal chat AI actually TRIGGER the
 // bot's own content commands (download, image, weather, news, pinterest,
 // tts, stylish text, web search) on the user's behalf, instead of just
-// talking about them. Uses Groq's OpenAI-compatible function-calling.
+// talking about them. Uses AgentRouter (DeepSeek V4.1 Flash) function-calling
+// through the OpenAI-compatible translation layer in lib/agentrouter.js.
 //
 // Admin/config commands (ban, sudo, mode, prefix, botname, etc.) are
 // deliberately NOT exposed here and stay owner-only — letting the AI (or
@@ -1040,7 +1071,7 @@ async function runAiTool(sock, { from, msg, config }, toolName, toolArgs) {
     }
 }
 
-// Sends one Groq chat-completions request with tool definitions attached,
+// Sends one AgentRouter (DeepSeek V4.1 Flash) request with tool definitions,
 // executes any tools the model chooses to call (each tool sends its own
 // WhatsApp message directly), then asks the model for one short natural
 // closing reply. Returns that closing reply string, or a plain answer
@@ -1105,7 +1136,7 @@ async function chatWithTools(sock, { from, msg, config, systemPrompt, history, q
         { role: "user", content: question },
     ];
 
-    const firstData = await groq.groqChatWithFallback({ model: "llama-3.3-70b-versatile", messages: baseMessages, tools: AI_TOOLS, tool_choice: "auto" });
+    const firstData = await groq.groqChatWithFallback({ model: (typeof config !== "undefined" && config.DEEPSEEK_MODEL) || "deepseek-v4.1-flash", messages: baseMessages, tools: AI_TOOLS, tool_choice: "auto" });
 
     const choiceMsg = firstData.choices?.[0]?.message;
     let toolCalls = choiceMsg?.tool_calls;
@@ -1128,7 +1159,7 @@ async function chatWithTools(sock, { from, msg, config, systemPrompt, history, q
     }
 
     const followData = await groq.groqChatWithFallback({
-        model: "llama-3.3-70b-versatile",
+        model: (typeof config !== "undefined" && config.DEEPSEEK_MODEL) || "deepseek-v4.1-flash",
         messages: [...baseMessages, choiceMsg, ...toolResultMessages],
     });
     return sanitizeAiText(followData.choices?.[0]?.message?.content) || "✅ Ho gaya!";
@@ -1180,12 +1211,12 @@ async function genericVideoDownload(sock, { from, msg, url, label, emoji }) {
         "--no-playlist",
         "--geo-bypass",
         "--no-check-certificates",
-        "--cookies", path.join(__dirname, "cookies.txt"),
-        url,
     ];
+    if (hasCookiesFile()) args.push("--cookies", config.COOKIES_PATH || path.join(__dirname, "cookies.txt"));
+    args.push(url);
 
     await new Promise((resolve, reject) => {
-        const proc = spawn("/usr/local/bin/yt-dlp", args, { env: process.env });
+        const proc = spawn(getYtDlpPath(), args, { env: process.env });
         let stderr = "";
         proc.stderr.on("data", (d) => (stderr += d.toString()));
         proc.on("error", (err) => reject(new Error(`yt-dlp not found or failed to start: ${err.message}`)));
@@ -1203,8 +1234,8 @@ async function genericVideoDownload(sock, { from, msg, url, label, emoji }) {
     fs.unlink(filePath, () => {});
 }
 
-// Free, no-API-key translation fallback (MyMemory) — used only if Groq is
-// unavailable/exhausted. Good enough for short/medium text.
+// Free, no-API-key translation fallback (MyMemory) — used only if the
+// AgentRouter backend is unavailable/exhausted. Good enough for short text.
 const LANG_CODE_MAP = {
     english: "en", eng: "en", en: "en",
     urdu: "ur", ur: "ur",
@@ -1287,7 +1318,7 @@ const allCommands = [
             menu += `│ 📜 ᴄᴏᴍᴍᴀɴᴅs : ${allCommands.length}\n`;
             menu += `│ ⏱️ ᴜᴘᴛɪᴍᴇ   : ${mins}m ${secs}s\n`;
             menu += `│ ⚙️ ᴍᴏᴅᴇ     : ${config.MODE || "public"}\n`;
-            menu += `│ 🧠 ᴀɪ ᴄᴏʀᴇ  : Groq — Llama 3.3 (70B)\n`;
+            menu += `│ 🧠 ᴀɪ ᴄᴏʀᴇ  : DeepSeek V4.1 Flash (AgentRouter)\n`;
             menu += `│ 📦 ᴘʀᴇғɪx   : "${config.PREFIX || "."}"\n`;
             menu += `│ 📱 ᴏᴡɴᴇʀ    : wa.me/${config.OWNER_NUMBER || "N/A"}\n`;
             menu += `└─────────────────────`;
@@ -1353,7 +1384,7 @@ const allCommands = [
                 `⚡ *${config.BOT_NAME || "Tasmee-Ai-Bot"}* — ONLINE\n\n` +
                 `🟢 Status: Active & Running\n` +
                 `⏱️ Uptime: ${hrs}h ${mins}m ${secs}s\n` +
-                `🧠 AI Engine: Groq (Llama 3.3 70B)\n` +
+                `🧠 AI Engine: DeepSeek V4.1 Flash (AgentRouter)\n` +
                 `💾 Memory: ${memMB} MB\n` +
                 `📦 Node.js: ${process.version}\n` +
                 `🏷️ Version: 2.0 — Advanced\n\n` +
@@ -2423,7 +2454,7 @@ const allCommands = [
                 const systemPrompt =
                     `Aaj ki tareekh: ${getPakistanDateTimeString()}. Neeche live web search results diye gaye hain — inhe apne alfaz mein use karke, Roman Urdu mein, seedha aur mukhtasar jawab dein. Aakhir mein 1-2 source links bhi de dein.\n\n${context}`;
                 const data = await groq.groqChatWithFallback({
-                    model: "llama-3.3-70b-versatile",
+                    model: (typeof config !== "undefined" && config.DEEPSEEK_MODEL) || "deepseek-v4.1-flash",
                     messages: [
                         { role: "system", content: systemPrompt },
                         { role: "user", content: query },
@@ -2753,7 +2784,7 @@ const allCommands = [
                 if (!text.trim()) throw new Error("PDF se text nahi nikal saka (scanned/image PDF ho sakti hai).");
                 const trimmed = text.slice(0, 15000);
                 const data = await groq.groqChatWithFallback({
-                    model: "llama-3.3-70b-versatile",
+                    model: (typeof config !== "undefined" && config.DEEPSEEK_MODEL) || "deepseek-v4.1-flash",
                     messages: [
                         { role: "system", content: "You are a helpful assistant answering questions about a document. Answer in Roman Urdu/English mix, clearly and concisely, using only the provided document text." },
                         { role: "user", content: `Document content:\n\n${trimmed}\n\nQuestion: ${question}` },
@@ -2784,7 +2815,7 @@ const allCommands = [
                 if (!text.trim()) throw new Error("PDF se text nahi nikal saka (scanned/image PDF ho sakti hai).");
                 const trimmed = text.slice(0, 20000);
                 const data = await groq.groqChatWithFallback({
-                    model: "llama-3.3-70b-versatile",
+                    model: (typeof config !== "undefined" && config.DEEPSEEK_MODEL) || "deepseek-v4.1-flash",
                     messages: [
                         { role: "system", content: "Summarize the given document clearly in Roman Urdu, covering all main points in bullet points where useful. Keep it concise but complete." },
                         { role: "user", content: trimmed },
@@ -2821,7 +2852,7 @@ const allCommands = [
                     return;
                 }
                 const data = await groq.groqChatWithFallback({
-                    model: "llama-3.3-70b-versatile",
+                    model: (typeof config !== "undefined" && config.DEEPSEEK_MODEL) || "deepseek-v4.1-flash",
                     messages: [
                         { role: "system", content: "You are a patient tutor. Solve the student's question step-by-step, explaining the working clearly in Roman Urdu/English mix, not just the final answer." },
                         { role: "user", content: question },
@@ -2917,12 +2948,12 @@ const allCommands = [
                 }, { quoted: msg });
             }
 
-            // Primary: Groq (best quality, understands Roman Urdu/mixed text well).
-            // Fallback: free MyMemory API (no key needed) if every Groq key fails.
+            // Primary: AgentRouter DeepSeek V4.1 Flash (understands Roman Urdu).
+            // Fallback: free MyMemory API (no key needed) if every key fails.
             try {
                 if (groq.getKeys().length > 0) {
                     const data = await groq.groqChatWithFallback({
-                        model: "llama-3.3-70b-versatile",
+                        model: (typeof config !== "undefined" && config.DEEPSEEK_MODEL) || "deepseek-v4.1-flash",
                         messages: [
                             { role: "system", content: `Translate the user's text into ${targetLang}. Reply with ONLY the translation, nothing else — no notes, no quotes, no explanation.` },
                             { role: "user", content: text },
@@ -2934,9 +2965,9 @@ const allCommands = [
                         return;
                     }
                 }
-                throw new Error("Groq translation empty");
+                throw new Error("AgentRouter translation empty");
             } catch (err) {
-                console.log("⚠️ Groq translate failed, using free fallback API:", err.message);
+                console.log("⚠️ AgentRouter translate failed, using free fallback API:", err.message);
                 try {
                     const translated = await translateFallback(text, targetLang);
                     if (!translated) throw new Error("empty");
@@ -2956,7 +2987,7 @@ const allCommands = [
             const topic = args.join(" ").trim() || "mohabbat";
             try {
                 const data = await groq.groqChatWithFallback({
-                    model: "llama-3.3-70b-versatile",
+                    model: (typeof config !== "undefined" && config.DEEPSEEK_MODEL) || "deepseek-v4.1-flash",
                     messages: [
                         { role: "system", content: "You write short, beautiful 2-4 line Urdu shayari in Roman Urdu script. Reply with ONLY the shayari, nothing else." },
                         { role: "user", content: `Shayari likho "${topic}" ke topic par.` },
@@ -2977,7 +3008,7 @@ const allCommands = [
             if (groq.getKeys().length === 0) return sock.sendMessage(from, { text: "⚠️ API key not set." });
             try {
                 const data = await groq.groqChatWithFallback({
-                    model: "llama-3.3-70b-versatile",
+                    model: (typeof config !== "undefined" && config.DEEPSEEK_MODEL) || "deepseek-v4.1-flash",
                     messages: [
                         { role: "system", content: "Tell one short, clean, funny joke in Roman Urdu/English mix. Reply with ONLY the joke." },
                         { role: "user", content: "Ek joke sunao." },
@@ -2998,7 +3029,7 @@ const allCommands = [
             if (groq.getKeys().length === 0) return sock.sendMessage(from, { text: "⚠️ API key not set." });
             try {
                 const data = await groq.groqChatWithFallback({
-                    model: "llama-3.3-70b-versatile",
+                    model: (typeof config !== "undefined" && config.DEEPSEEK_MODEL) || "deepseek-v4.1-flash",
                     messages: [
                         { role: "system", content: "Share one short motivational quote (Islamic wisdom or general life advice) in Roman Urdu or English. Reply with ONLY the quote." },
                         { role: "user", content: "Aaj ka ek quote do." },

@@ -1,8 +1,15 @@
 const fs = require("fs");
+const path = require("path");
 const { getConfig } = require("./lib/configdb");
 
-if (fs.existsSync("config.env")) {
-    require("dotenv").config({ path: "./config.env" });
+// Load secrets from .env first (standard), then config.env (legacy name).
+// Both are resolved relative to this file so the bot finds them no matter
+// which directory it was started from (PM2, systemd, Docker, SSH).
+for (const envFile of [".env", "config.env"]) {
+    const envPath = path.join(__dirname, envFile);
+    if (fs.existsSync(envPath)) {
+        require("dotenv").config({ path: envPath });
+    }
 }
 
 module.exports = {
@@ -12,6 +19,34 @@ module.exports = {
     PREFIX: process.env.PREFIX || getConfig("PREFIX") || ".",
 
     CHATBOT: process.env.CHATBOT || getConfig("CHATBOT") || "on",
+
+    // ===== AGENTROUTER / DEEPSEEK V4.1 FLASH =====
+    // Primary AI backend. AGENTROUTER_API_KEY is the one required key;
+    // _2.._5 are optional backup keys used automatically if the first one
+    // hits a rate limit / quota / auth error.
+    AGENTROUTER_API_KEY: process.env.AGENTROUTER_API_KEY || "",
+    AGENTROUTER_API_KEY_2: process.env.AGENTROUTER_API_KEY_2 || "",
+    AGENTROUTER_API_KEY_3: process.env.AGENTROUTER_API_KEY_3 || "",
+    AGENTROUTER_API_KEY_4: process.env.AGENTROUTER_API_KEY_4 || "",
+    AGENTROUTER_API_KEY_5: process.env.AGENTROUTER_API_KEY_5 || "",
+    AGENTROUTER_BASE_URL: process.env.AGENTROUTER_BASE_URL || "https://agentrouter.org/v1",
+    DEEPSEEK_MODEL: process.env.DEEPSEEK_MODEL || process.env.AGENTROUTER_MODEL || "deepseek-v4.1-flash",
+
+    // Optional extra speech-to-text providers. AgentRouter has no audio
+    // transcription on this plan, so voice notes use local Whisper
+    // (@huggingface/transformers) by default. A Groq/OpenAI Whisper key is
+    // used first when present because it is faster.
+    GROQ_API_KEY: process.env.GROQ_API_KEY || "",
+    GROQ_API_KEY_2: process.env.GROQ_API_KEY_2 || "",
+    OPENAI_WHISPER_API_KEY: process.env.OPENAI_WHISPER_API_KEY || "",
+    WHISPER_MODEL: process.env.WHISPER_MODEL || "Xenova/whisper-tiny",
+    FFMPEG_PATH: process.env.FFMPEG_PATH || "ffmpeg",
+
+    // yt-dlp binary. Linux servers (Hostinger VPS / Docker) keep it at
+    // /usr/local/bin/yt-dlp; Windows dev machines can leave the default
+    // "yt-dlp" on PATH.
+    YTDLP_PATH: process.env.YTDLP_PATH || (process.platform === "win32" ? "yt-dlp" : "/usr/local/bin/yt-dlp"),
+    COOKIES_PATH: process.env.COOKIES_PATH || path.join(__dirname, "cookies.txt"),
 
     OPENAI_API_KEY: process.env.OPENAI_API_KEY || "",
 

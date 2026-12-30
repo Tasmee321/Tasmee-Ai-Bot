@@ -8,15 +8,16 @@ WORKDIR /app
 # - ffmpeg: REQUIRED so yt-dlp can actually convert audio to real .mp3
 #   (without it, "bestaudio" downloads raw webm/opus which WhatsApp mobile
 #   rejects even if we just rename it to .mp3)
-# - fonts-dejavu-core + fontconfig: REQUIRED for sharp/librsvg to actually
-#   render text inside generated SVG->PNG images (e.g. the .text command).
-#   Without any fonts installed, text comes out blank/invisible on the image.
+# - fonts-dejavu-core + fonts-noto-core + fontconfig: REQUIRED for sharp/librsvg
+#   to actually render text inside generated SVG->PNG images (e.g. the .text
+#   command), including Urdu/Arabic script. Without fonts, text is invisible.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     python3 \
     curl \
     git \
     ffmpeg \
     fonts-dejavu-core \
+    fonts-noto-core \
     fontconfig \
     ca-certificates \
     && curl -L https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o /usr/local/bin/yt-dlp \
@@ -32,10 +33,10 @@ RUN npm install --omit=dev
 # Copy the rest of the project
 COPY . .
 
-# Render (and similar platforms) provide a PORT env var; our health-check
-# server in index.js binds to it automatically. 9090 is just the local default.
+# The health-check / QR-linking HTTP server in index.js binds to PORT
+# (default 9090) for Hostinger VPS / Docker health checks and browser pairing.
 EXPOSE 9090
 
-# Run the bot directly (no PM2 wrapper) so the platform can correctly
+# Run the bot directly (no PM2 wrapper inside the container) so Docker can
 # detect crashes/restarts.
 CMD ["node", "index.js"]

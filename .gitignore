@@ -143,3 +143,15 @@ dist
 vite.config.js.timestamp-*
 vite.config.ts.timestamp-*
 .vite/
+
+# ---- Tasmee-Ai-Bot runtime secrets / state ----
+# Legacy env filename used by old deployments
+config.env
+# WhatsApp session backups contain live login credentials
+session_backups/
+# 24h chat memory + runtime state
+data/memory.json
+# yt-dlp cookies (may contain logged-in YouTube session cookies)
+cookies.txt
+# Local Whisper model cache (downloaded on first voice note)
+data/models/
