@@ -94,9 +94,15 @@ async function runYtSelfTest() {
         if (yt) {
             const stDir = binaries.getExecTmpDir();
             const stOut = path.join(stDir, "selftest_yt.%(ext)s");
+            // Same --ffmpeg-location the real download path passes: npm skips
+            // the installer's postinstall chmod on Hostinger, getFfmpegPath()
+            // re-chmods it before handing the dir to yt-dlp.
+            const ff = binaries.getFfmpegPath();
+            const ffArgs = ff && ff !== "ffmpeg" ? ["--ffmpeg-location", path.dirname(ff)] : [];
+            console.log("🧪 YT selftest | ffmpeg:", ff || "NOT FOUND");
             const r = await binaries.runCheck(
                 yt.command,
-                [...cArgs, "--no-playlist", "--no-warnings", "--extractor-args", "youtube:player_client=tv", "-f", "bestaudio/best", "-x", "--audio-format", "mp3", "--audio-quality", "0", "-o", stOut, "https://www.youtube.com/watch?v=y3RhoAQXJ8I"],
+                [...cArgs, ...ffArgs, "--no-playlist", "--no-warnings", "--extractor-args", "youtube:player_client=tv", "-f", "bestaudio/best", "-x", "--audio-format", "mp3", "--audio-quality", "0", "-o", stOut, "https://www.youtube.com/watch?v=y3RhoAQXJ8I"],
                 150000
             );
             let got = "";
