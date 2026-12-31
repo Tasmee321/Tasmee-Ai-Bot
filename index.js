@@ -29,7 +29,6 @@ const binaries = require("./lib/binaries");
 // search, logging the outcome so failures are visible in runtime logs.
 async function runYtSelfTest() {
     try {
-        process.env.TASMEE_DENO_CAPTURE = "1"; // deno wrapper tees stdin/stdout/stderr into bin/tmp for diagnosis
         const youtube = require("./lib/youtube");
         console.log(`🧪 YT selftest | tmpdir=${binaries.getExecTmpDir()} | platform=${process.platform}`);
         const yt = await binaries.ensureYtDlp();
@@ -61,14 +60,6 @@ async function runYtSelfTest() {
                 45000
             );
             console.log("🧪 YT selftest | missing_pot simulate:", rp.ok ? `OK ${rp.out.trim().slice(0, 120)}` : `FAIL ${String(rp.detail).replace(/\s+/g, " ").slice(-300)}`);
-            // Official minified EJS solver scripts straight from github.com/yt-dlp/ejs
-            // (bypasses whatever the bundled yt_dlp_ejs package hands out).
-            const rrc = await binaries.runCheck(
-                yt.command,
-                [...cArgs, "--simulate", "--no-playlist", "--remote-components", "ejs:github", "--print", "%(title)s | %(format_id)s", "https://www.youtube.com/watch?v=y3RhoAQXJ8I"],
-                60000
-            );
-            console.log("🧪 YT selftest | ejs:github simulate:", rrc.ok ? `OK ${rrc.out.trim().slice(0, 120)}` : `FAIL ${String(rrc.detail).replace(/\s+/g, " ").slice(-260)}`);
             // Diagnostic: which video formats did YouTube actually hand out?
             const rf = await binaries.runCheck(
                 yt.command,
@@ -122,45 +113,6 @@ async function runYtSelfTest() {
             console.log(`🧪 YT selftest | http resolve: OK via ${s.source} in ${Date.now() - t0}ms | audio=${!!s.audio} video=${!!s.video} vo=${!!s.videoOnly}`);
         } catch (e) {
             console.log("🧪 YT selftest | http resolve FAIL:", e.message);
-        }
-        // What did the EJS solver actually print on stdout? (deno wrapper capture)
-        try {
-            const capDir = path.join(binaries.BIN_DIR, "tmp");
-            const outP = path.join(capDir, "deno_last_out.txt");
-            if (fs.existsSync(outP)) {
-                const o = fs.readFileSync(outP, "utf8");
-                console.log(`🧪 YT selftest | deno stdout len=${o.length} head=${JSON.stringify(o.slice(0, 300))}`);
-                try {
-                    const j = JSON.parse(o);
-                    console.log(`🧪 YT selftest | deno stdout json: ${j && typeof j === "object" ? Object.keys(j).join(",") : typeof j}`);
-                } catch (e2) {
-                    console.log("🧪 YT selftest | deno stdout NOT json:", e2.message);
-                }
-                const errP = path.join(capDir, "deno_last_err.txt");
-                const e2 = fs.existsSync(errP) ? fs.readFileSync(errP, "utf8") : "";
-                console.log(`🧪 YT selftest | deno stderr tail=${JSON.stringify(e2.slice(-400))}`);
-                const inP = path.join(capDir, "deno_last_in.js");
-                if (fs.existsSync(inP)) console.log(`🧪 YT selftest | deno stdin bytes=${fs.statSync(inP).size}`);
-            } else {
-                console.log("🧪 YT selftest | deno capture: no file");
-            }
-        } catch (e) {
-            console.log("🧪 YT selftest | capture read err:", e.message);
-        }
-        // Why is deno's stdout wrapped as {timestamp,level,message}? Probe env + a bare deno eval.
-        try {
-            const sus = Object.keys(process.env).filter((k) => /NODE|DENO|PRELOAD|LOG|SHIM|WRAP|HOST/i.test(k)).join(",");
-            console.log("🧪 YT selftest | env-suspicious:", sus.slice(0, 500));
-            for (const k of ["NODE_OPTIONS", "LD_PRELOAD", "DENO_DIR", "DENO_NO_UPDATE_CHECK", "DENO_LOG"]) {
-                if (process.env[k]) console.log(`🧪 YT selftest | env ${k}=${String(process.env[k]).slice(0, 200)}`);
-            }
-            const denoBin = path.join(binaries.BIN_DIR, "deno");
-            if (fs.existsSync(denoBin)) {
-                const dr = await binaries.runCheck(denoBin, ["eval", "console.log(JSON.stringify({type:'result',probe:1}))"], 15000);
-                console.log("🧪 YT selftest | deno eval out:", JSON.stringify(String(dr.out).slice(0, 300)), "err:", JSON.stringify(String(dr.err).slice(0, 200)));
-            }
-        } catch (e) {
-            console.log("🧪 YT selftest | env probe err:", e.message);
         }
     } catch (e) {
         console.log("🧪 YT selftest error:", e.message);
