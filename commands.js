@@ -593,13 +593,16 @@ async function downloadYt(sock, { from, msg, target, label, wantsVideo, config }
     // check, so when a cookies.txt (YT_COOKIES env) is present it goes FIRST.
     const attempts = [];
     if (hasCookiesFile()) {
-        attempts.push({ useCookies: true, playerClient: "web", skipWebClients: false });
+        // Hostinger runtime log (2026-12-31T19:04Z): with cookies, "tv" is the
+        // only client that both simulates AND hands out downloadable formats.
+        // web/ios answer "Requested format is not available" (missing PO token).
         attempts.push({ useCookies: true, playerClient: "tv" });
+        attempts.push({ useCookies: true, playerClient: "web", skipWebClients: false });
     }
     attempts.push(
+        { useCookies: false, playerClient: "tv" },
         { useCookies: false, playerClient: "android_vr" },
         { useCookies: false, playerClient: "android" },
-        { useCookies: false, playerClient: "tv" },
         { useCookies: false, playerClient: "ios" },
         { useCookies: true, playerClient: "web,mweb,android", skipWebClients: false }
     );
