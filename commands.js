@@ -434,8 +434,13 @@ async function runYtDlpOnce(args) {
     const { spawn } = require("child_process");
     const yt = await binaries.ensureYtDlp();
     if (!yt) throw new Error("yt-dlp available nahi — server par download block ho raha hai.");
+    // Optional egress proxy (YT_PROXY=http://user:pass@host:port). YouTube blocks
+    // datacenter IPs with a bot check; a residential proxy or account cookies
+    // (YT_COOKIES) are the two ways past it.
+    const proxy = (process.env.YT_PROXY || "").trim();
+    const fullArgs = proxy ? ["--proxy", proxy, ...args] : args;
     return new Promise((resolve, reject) => {
-        const proc = spawn(yt.command, [...yt.args, ...args], { env: binaries.childEnv() });
+        const proc = spawn(yt.command, [...yt.args, ...fullArgs], { env: binaries.childEnv() });
         let stderr = "";
         proc.stderr.on("data", (d) => (stderr += d.toString()));
         proc.on("error", (err) => reject(new Error(`yt-dlp error: ${err.message}`)));
@@ -575,12 +580,19 @@ async function downloadYt(sock, { from, msg, target, label, wantsVideo, config }
 
     // Pehle 3 fast non-web clients try karte hain (bina cookies), phir agar
     // sab fail ho jayein to cookies + web/mweb/android combo.
-    const attempts = [
+    // On datacenter IPs YouTube answers every anonymous client with the bot
+    // check, so when a cookies.txt (YT_COOKIES env) is present it goes FIRST.
+    const attempts = [];
+    if (hasCookiesFile()) {
+        attempts.push({ useCookies: true, playerClient: "web", skipWebClients: false });
+        attempts.push({ useCookies: true, playerClient: "tv" });
+    }
+    attempts.push(
         { useCookies: false, playerClient: "android" },
         { useCookies: false, playerClient: "tv" },
         { useCookies: false, playerClient: "ios" },
-        { useCookies: true, playerClient: "web,mweb,android", skipWebClients: false },
-    ];
+        { useCookies: true, playerClient: "web,mweb,android", skipWebClients: false }
+    );
 
     let lastErr = null;
     let sentViaYtDlp = false;
