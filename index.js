@@ -24,6 +24,35 @@ const memory = require("./lib/memory");
 const groq = require("./lib/groq");
 const binaries = require("./lib/binaries");
 
+// Boot-time diagnostic (runs once after WhatsApp connects): verifies yt-dlp
+// (with the TMPDIR redirect for noexec hosts) and the pure-HTTP YouTube
+// search, logging the outcome so failures are visible in runtime logs.
+async function runYtSelfTest() {
+    try {
+        const youtube = require("./lib/youtube");
+        console.log(`🧪 YT selftest | tmpdir=${binaries.getExecTmpDir()} | platform=${process.platform}`);
+        const yt = await binaries.ensureYtDlp();
+        console.log("🧪 YT selftest | yt-dlp:", yt ? `${yt.command} ${yt.args.join(" ")}` : "UNAVAILABLE");
+        if (yt) {
+            const r = await binaries.runCheck(
+                yt.command,
+                [...yt.args, "--simulate", "--no-warnings", "--no-playlist", "--print", "%(title)s | %(format_id)s", "https://www.youtube.com/watch?v=y3RhoAQXJ8I"],
+                45000
+            );
+            console.log("🧪 YT selftest | yt-dlp simulate:", r.ok ? `OK ${r.out.trim().slice(0, 120)}` : `FAIL ${String(r.detail).slice(0, 300)}`);
+        }
+        try {
+            const t0 = Date.now();
+            const res = await youtube.searchYouTube("moonrise", 1);
+            console.log(`🧪 YT selftest | http search: OK ${res.length} in ${Date.now() - t0}ms -> ${String(res[0]?.title || "").slice(0, 60)}`);
+        } catch (e) {
+            console.log("🧪 YT selftest | http search FAIL:", e.message);
+        }
+    } catch (e) {
+        console.log("🧪 YT selftest error:", e.message);
+    }
+}
+
 // ============================================
 // Crash-safety net. Without this, a single unhandled promise rejection
 // anywhere (even deep inside a dependency, not our own code) kills the
@@ -809,6 +838,10 @@ async function startBotInner() {
                 }, 30000);
             }
             backupSession();
+            if (!global.__ytSelfTestDone) {
+                global.__ytSelfTestDone = true;
+                runYtSelfTest().catch(() => {});
+            }
             if (!backupIntervalHandle) {
                 // Only ever create ONE recurring backup interval, no matter how
                 // many times the bot reconnects over its lifetime.
@@ -1243,6 +1276,7 @@ async function startBotInner() {
                 const consumed = consumePending(pendingTTSRequest, from); // always clears the entry
                 if (consumed && !isUnrelated) {
                     try {
+                        await sock.sendPresenceUpdate("recording", from).catch(() => {});
                         const speech = await commandList.synthesizeSpeech(text);
                         await sock.sendMessage(from, { audio: speech, mimetype: speech.mimetype || "audio/ogg; codecs=opus", ptt: speech.ptt !== false }, { quoted: msg });
                     } catch (err) {

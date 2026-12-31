@@ -16,6 +16,7 @@ const { ASMA_UL_HUSNA, DUAS } = require("./lib/islamicdata");
 const binaries = require("./lib/binaries");
 const { webSearch } = require("./lib/websearch");
 const docgen = require("./lib/docgen");
+const youtube = require("./lib/youtube");
 
 // WhatsApp rejects media above ~16MB; leave headroom for container overhead.
 const MAX_WHATSAPP_MEDIA_BYTES = 15.5 * 1024 * 1024;
@@ -434,7 +435,7 @@ async function runYtDlpOnce(args) {
     const yt = await binaries.ensureYtDlp();
     if (!yt) throw new Error("yt-dlp available nahi — server par download block ho raha hai.");
     return new Promise((resolve, reject) => {
-        const proc = spawn(yt.command, [...yt.args, ...args], { env: process.env });
+        const proc = spawn(yt.command, [...yt.args, ...args], { env: binaries.childEnv() });
         let stderr = "";
         proc.stderr.on("data", (d) => (stderr += d.toString()));
         proc.on("error", (err) => reject(new Error(`yt-dlp error: ${err.message}`)));
@@ -445,6 +446,122 @@ async function runYtDlpOnce(args) {
     });
 }
 
+// Downloads a direct googlevideo/mirror URL into memory with a hard cap so a
+// huge stream can never blow up the Node heap or the WhatsApp 16MB limit.
+async function fetchStreamToBuffer(url, ua, maxBytes = MAX_WHATSAPP_MEDIA_BYTES) {
+    const res = await fetch(url, {
+        headers: { "User-Agent": ua || "Mozilla/5.0", Range: "bytes=0-" },
+        redirect: "follow",
+    });
+    if (!res.ok || !res.body) throw new Error(`stream HTTP ${res.status}`);
+    const declared = Number(res.headers.get("content-length") || 0);
+    if (declared && declared > maxBytes) {
+        try { await res.body.cancel(); } catch {}
+        throw new Error(`file bohat badi hai (${(declared / (1024 * 1024)).toFixed(1)}MB) — WhatsApp limit 16MB`);
+    }
+    const reader = res.body.getReader();
+    const chunks = [];
+    let total = 0;
+    for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > maxBytes) {
+            try { await reader.cancel(); } catch {}
+            throw new Error(`file bohat badi hai (>${(maxBytes / (1024 * 1024)).toFixed(1)}MB) — WhatsApp limit 16MB`);
+        }
+        chunks.push(Buffer.from(value));
+    }
+    if (!total) throw new Error("stream khali aaya");
+    return Buffer.concat(chunks);
+}
+
+// Muxes separate video-only + audio streams into one mp4 using ffmpeg.
+// Temp files are required because ffmpeg cannot read two pipes at once here.
+async function muxVideoAudio(videoBuf, audioBuf) {
+    const { spawn } = require("child_process");
+    const os = require("os");
+    const id = `mux_${Date.now()}_${Math.floor(Math.random() * 10000)}`;
+    const dir = os.tmpdir();
+    const vPath = path.join(dir, `${id}.v.mp4`);
+    const aPath = path.join(dir, `${id}.a.m4a`);
+    const oPath = path.join(dir, `${id}.out.mp4`);
+    fs.writeFileSync(vPath, videoBuf);
+    fs.writeFileSync(aPath, audioBuf);
+    try {
+        const ffmpeg = binaries.getFfmpegPath();
+        await new Promise((resolve, reject) => {
+            const proc = spawn(ffmpeg, [
+                "-hide_banner", "-loglevel", "error", "-y",
+                "-i", vPath, "-i", aPath,
+                "-c", "copy", "-movflags", "faststart", "-shortest",
+                oPath,
+            ], { env: binaries.childEnv() });
+            let err = "";
+            proc.stderr.on("data", (d) => (err += d.toString()));
+            proc.on("error", (e) => reject(new Error(`ffmpeg start nahi hua: ${e.message}`)));
+            proc.on("close", (code) => (code === 0 ? resolve() : reject(new Error(err.slice(-300) || `ffmpeg exit ${code}`))));
+        });
+        return fs.readFileSync(oPath);
+    } finally {
+        for (const p of [vPath, aPath, oPath]) { try { fs.unlinkSync(p); } catch {} }
+    }
+}
+
+// Binary-free YouTube download: resolve direct stream URLs over HTTPS and
+// pull them with fetch. Used when yt-dlp cannot run on the host.
+async function downloadYtViaHttp(sock, { from, msg, videoId, wantsVideo, label }) {
+    const streams = await youtube.resolveStreams(videoId);
+    const title = String(streams.title || label || "media").replace(/[\\/:*?"<>|]/g, "").slice(0, 80).trim() || "media";
+    const ua = streams.ua;
+    console.log(`⬇️ YT http download (${streams.source}) videoId=${videoId} wantsVideo=${!!wantsVideo}`);
+
+    if (!wantsVideo) {
+        if (!streams.audio) throw new Error("audio stream nahi mila");
+        const buf = await fetchStreamToBuffer(streams.audio.url, ua);
+        await sock.sendMessage(from, {
+            audio: buf,
+            mimetype: streams.audio.mimeType || "audio/mp4",
+            fileName: `${title}.m4a`,
+        }, { quoted: msg });
+        return;
+    }
+
+    if (streams.video) {
+        const buf = await fetchStreamToBuffer(streams.video.url, ua);
+        await sock.sendMessage(from, { video: buf, caption: `🎬 ${title}`, mimetype: "video/mp4" }, { quoted: msg });
+        return;
+    }
+
+    if (streams.videoOnly && streams.audio) {
+        const [vBuf, aBuf] = await Promise.all([
+            fetchStreamToBuffer(streams.videoOnly.url, ua),
+            fetchStreamToBuffer(streams.audio.url, ua),
+        ]);
+        const out = await muxVideoAudio(vBuf, aBuf);
+        if (out.length > MAX_WHATSAPP_MEDIA_BYTES) {
+            throw new Error(`video ${(out.length / (1024 * 1024)).toFixed(1)}MB hai — WhatsApp limit 16MB. Audio try karein.`);
+        }
+        await sock.sendMessage(from, { video: out, caption: `🎬 ${title}`, mimetype: "video/mp4" }, { quoted: msg });
+        return;
+    }
+
+    throw new Error("is video ka playable stream nahi mila");
+}
+
+function sendYtDlpResult(sock, { from, msg, tmpDir, jobId, wantsVideo }) {
+    const matchFile = fs.readdirSync(tmpDir).find((f) => f.startsWith(jobId));
+    if (!matchFile) throw new Error("Download finished but output file was not found.");
+    const filePath = path.join(tmpDir, matchFile);
+    const buffer = fs.readFileSync(filePath);
+    const title = matchFile.replace(/^yt_\d+_\d+\./, "").replace(/\.[^/.]+$/, "") || "media";
+    fs.unlink(filePath, () => {});
+    if (wantsVideo) {
+        return sock.sendMessage(from, { video: buffer, caption: `🎬 ${title}`, mimetype: "video/mp4" }, { quoted: msg });
+    }
+    return sock.sendMessage(from, { audio: buffer, mimetype: "audio/mpeg", fileName: `${title}.mp3` }, { quoted: msg });
+}
+
 async function downloadYt(sock, { from, msg, target, label, wantsVideo, config }) {
     const os = require("os");
 
@@ -452,14 +569,12 @@ async function downloadYt(sock, { from, msg, target, label, wantsVideo, config }
     const tmpDir = os.tmpdir();
     const outTemplate = path.join(tmpDir, `${jobId}.%(ext)s`);
     const format = wantsVideo ? "best[ext=mp4]/best" : "bestaudio";
+    const videoId = youtube.extractVideoId(target);
 
     await sock.sendMessage(from, { text: `⏳ Downloading *${label}* as ${wantsVideo ? "video" : "audio"}, please wait...` });
 
     // Pehle 3 fast non-web clients try karte hain (bina cookies), phir agar
-    // sab fail ho jayein (jaise 403 Forbidden — kabhi kabhi YouTube in
-    // clients ko bhi block kar deta hai) to aakhri fallback ke taur par
-    // cookies + web/mweb/android combo try karte hain — ye zyada resilient
-    // hai lekin thora slow, is liye sirf last resort hai.
+    // sab fail ho jayein to cookies + web/mweb/android combo.
     const attempts = [
         { useCookies: false, playerClient: "android" },
         { useCookies: false, playerClient: "tv" },
@@ -468,50 +583,54 @@ async function downloadYt(sock, { from, msg, target, label, wantsVideo, config }
     ];
 
     let lastErr = null;
-    for (const attempt of attempts) {
-        const args = buildYtdlpArgs({ format, outTemplate, wantsVideo, target, ...attempt });
+    let sentViaYtDlp = false;
+    const yt = await binaries.ensureYtDlp();
+    if (yt) {
+        for (const attempt of attempts) {
+            const args = buildYtdlpArgs({ format, outTemplate, wantsVideo, target, ...attempt });
+            try {
+                await runYtDlpOnce(args);
+                lastErr = null;
+                break;
+            } catch (err) {
+                lastErr = err;
+                console.log(`❌ YT attempt failed (${attempt.playerClient}):`, err.message);
+            }
+        }
+        if (!lastErr) {
+            try {
+                await sendYtDlpResult(sock, { from, msg, tmpDir, jobId, wantsVideo });
+                sentViaYtDlp = true;
+            } catch (err) {
+                lastErr = err;
+                console.log("❌ YT post-download error:", err.message);
+            }
+        }
+    } else {
+        lastErr = new Error("yt-dlp available nahi");
+    }
+
+    if (sentViaYtDlp) return { ok: true };
+
+    // Fallback: pure-HTTP resolver (InnerTube / Piped / Invidious mirrors).
+    if (videoId) {
         try {
-            await runYtDlpOnce(args);
-            lastErr = null; // Success!
-            break;
+            await downloadYtViaHttp(sock, { from, msg, videoId, wantsVideo, label });
+            return { ok: true };
         } catch (err) {
+            console.log("❌ YT http fallback failed:", err.message);
             lastErr = err;
-            console.log(`❌ YT attempt failed (${attempt.playerClient}):`, err.message);
-            // Move to the next client in the array
         }
     }
 
-    if (lastErr) {
-        console.log("❌ YT final error:", lastErr.message);
-        if (isOwner(msg, config)) {
-            await sock.sendMessage(from, { text: `❌ Download failed completely:\n\n${lastErr.message}` });
-        } else {
-            await sock.sendMessage(from, { text: "❌ Sorry, couldn't download that right now. Please try again later." });
-        }
-        return;
+    const errMsg = (lastErr && lastErr.message) || "unknown error";
+    console.log("❌ YT final error:", errMsg);
+    if (isOwner(msg, config)) {
+        await sock.sendMessage(from, { text: `❌ Download failed:\n\n${errMsg}` });
+    } else {
+        await sock.sendMessage(from, { text: "❌ Sorry, couldn't download that right now. Please try again later." });
     }
-
-    try {
-        const matchFile = fs.readdirSync(tmpDir).find((f) => f.startsWith(jobId));
-        if (!matchFile) throw new Error("Download finished but output file was not found.");
-        const filePath = path.join(tmpDir, matchFile);
-        const buffer = fs.readFileSync(filePath);
-        const title = matchFile.replace(/^yt_\d+_\d+\./, "").replace(/\.[^/.]+$/, "") || "media";
-
-        if (wantsVideo) {
-            await sock.sendMessage(from, { video: buffer, caption: `🎬 ${title}`, mimetype: "video/mp4" }, { quoted: msg });
-        } else {
-            await sock.sendMessage(from, { audio: buffer, mimetype: "audio/mpeg", fileName: `${title}.mp3` }, { quoted: msg });
-        }
-        fs.unlink(filePath, () => {});
-    } catch (err) {
-        console.log("❌ YT post-download error:", err.message);
-        if (isOwner(msg, config)) {
-            await sock.sendMessage(from, { text: `❌ Final step failed: ${err.message}` });
-        } else {
-            await sock.sendMessage(from, { text: "❌ Sorry, couldn't download that right now. Please try again later." });
-        }
-    }
+    return { ok: false, error: errMsg };
 }
 
 // Runs a real YouTube search (via yt-dlp, no AI involved) and returns the
@@ -526,6 +645,23 @@ function formatDuration(sec) {
 }
 
 async function searchYoutubeTop5(query) {
+    // 1) Pure-HTTP search (scrapes the normal results page) — no binary needed.
+    try {
+        const results = await youtube.searchYouTube(query, 5);
+        if (results && results.length) {
+            console.log(`✅ YouTube search (http): ${results.length} results for "${query}"`);
+            return results.map((r) => ({
+                id: r.id,
+                title: r.title || "Untitled",
+                duration: r.duration || formatDuration(r.durationSec),
+                uploader: r.uploader || "",
+            }));
+        }
+    } catch (err) {
+        console.log("⚠️ YouTube http search failed:", err.message);
+    }
+
+    // 2) yt-dlp fallback.
     const { spawn } = require("child_process");
     const yt = await binaries.ensureYtDlp();
     if (!yt) throw new Error("yt-dlp available nahi — server par download block ho raha hai.");
@@ -537,7 +673,7 @@ async function searchYoutubeTop5(query) {
             "--no-warnings",
             "--skip-download",
         ];
-        const proc = spawn(yt.command, [...yt.args, ...args], { env: process.env });
+        const proc = spawn(yt.command, [...yt.args, ...args], { env: binaries.childEnv() });
         let out = "";
         let err = "";
         proc.stdout.on("data", (d) => (out += d.toString()));
@@ -573,23 +709,23 @@ async function startYtFlow(sock, { from, msg, query, wantsVideo, config }) {
     const trimmed = (query || "").trim();
     if (!trimmed) {
         await sock.sendMessage(from, { text: "❌ Konsa gana/video chahiye? Naam ya link bhej dein." }, { quoted: msg });
-        return;
+        return { ok: false, error: "empty query" };
     }
 
-    const directUrl = /youtube\.com|youtu\.be/i.test(trimmed) ? trimmed : null;
+    const directVideoId = youtube.extractVideoId(trimmed);
+    const directUrl = directVideoId ? `https://www.youtube.com/watch?v=${directVideoId}` : null;
 
     // Direct link given — no need to search, go straight to audio/video ask.
     if (directUrl) {
         const label = "this link";
         if (wantsVideo === true || wantsVideo === false) {
-            await downloadYt(sock, { from, msg, target: directUrl, label, wantsVideo, config });
-            return;
+            return await downloadYt(sock, { from, msg, target: directUrl, label, wantsVideo, config });
         }
         module.exports.pendingYt.set(from, { target: directUrl, label });
         await sock.sendMessage(from, {
             text: `🎬 Download *${label}* as:\n\n1️⃣ Reply *audio*\n2️⃣ Reply *video*`,
         }, { quoted: msg });
-        return;
+        return { ok: true };
     }
 
     // Text query — search YouTube and show top 5 real results to pick from.
@@ -600,11 +736,11 @@ async function startYtFlow(sock, { from, msg, query, wantsVideo, config }) {
     } catch (err) {
         console.log("❌ YT search error:", err.message);
         await sock.sendMessage(from, { text: "❌ Search nahi ho saka, thori dair baad try karein." }, { quoted: msg });
-        return;
+        return { ok: false, error: err.message };
     }
     if (!results.length) {
         await sock.sendMessage(from, { text: `❌ "${trimmed}" ke liye koi result nahi mila.` }, { quoted: msg });
-        return;
+        return { ok: false, error: "no results" };
     }
 
     let list = `🎵 *"${trimmed}"* ke top results:\n\n`;
@@ -615,6 +751,7 @@ async function startYtFlow(sock, { from, msg, query, wantsVideo, config }) {
 
     module.exports.pendingYtChoice.set(from, { results, wantsVideo });
     await sock.sendMessage(from, { text: list }, { quoted: msg });
+    return { ok: true };
 }
 
 // ============================================
@@ -965,7 +1102,10 @@ async function runAiTool(sock, { from, msg, config }, toolName, toolArgs) {
                     return "User ne mana kar diya (decline) — download cancel, kuch search nahi kiya.";
                 }
                 const wantsVideo = toolArgs.format === "video" ? true : toolArgs.format === "audio" ? false : null;
-                await startYtFlow(sock, { from, msg, query: rawQuery, wantsVideo, config });
+                const r = await startYtFlow(sock, { from, msg, query: rawQuery, wantsVideo, config });
+                if (r && r.ok === false) {
+                    return `Download/search FAIL ho gayi — error: ${r.error}. User ko sach batao ke download nahi hua, claim mat karo.`;
+                }
                 return "Download shuru kar diya (ya audio/video poocha gaya).";
             }
             case "find_or_generate_image": {
@@ -973,6 +1113,8 @@ async function runAiTool(sock, { from, msg, config }, toolName, toolArgs) {
                 return "Image dhoondh kar bhej di.";
             }
             case "text_to_voice": {
+                // Show the "recording audio..." indicator while the voice note is generated.
+                await sock.sendPresenceUpdate("recording", from).catch(() => {});
                 const speech = await synthesizeSpeech(toolArgs.text || "");
                 await sock.sendMessage(from, { audio: speech, mimetype: speech.mimetype || "audio/ogg; codecs=opus", ptt: speech.ptt !== false }, { quoted: msg });
                 return "Voice note bhej diya.";
@@ -1255,7 +1397,7 @@ async function genericVideoDownload(sock, { from, msg, url, label, emoji }) {
     const yt = await binaries.ensureYtDlp();
     if (!yt) throw new Error("yt-dlp available nahi — server par download block ho raha hai.");
     await new Promise((resolve, reject) => {
-        const proc = spawn(yt.command, [...yt.args, ...args], { env: process.env });
+        const proc = spawn(yt.command, [...yt.args, ...args], { env: binaries.childEnv() });
         let stderr = "";
         proc.stderr.on("data", (d) => (stderr += d.toString()));
         proc.on("error", (err) => reject(new Error(`yt-dlp not found or failed to start: ${err.message}`)));
@@ -1543,6 +1685,7 @@ const allCommands = [
                 return;
             }
             try {
+                await sock.sendPresenceUpdate("recording", from).catch(() => {});
                 const speech = await synthesizeSpeech(text);
                 await sock.sendMessage(from, { audio: speech, mimetype: speech.mimetype || "audio/ogg; codecs=opus", ptt: speech.ptt !== false }, { quoted: msg });
             } catch (err) {
@@ -3590,6 +3733,7 @@ module.exports.downloadYt = downloadYt;
 module.exports.isOwner = isOwner;
 module.exports.synthesizeSpeech = synthesizeSpeech;
 module.exports.startYtFlow = startYtFlow;
+module.exports.searchYoutubeTop5 = searchYoutubeTop5;
 module.exports.generateAndSendImage = generateAndSendImage;
 module.exports.fetchOrGenerateImage = fetchOrGenerateImage;
 module.exports.webSearch = webSearch;
