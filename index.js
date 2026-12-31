@@ -305,26 +305,47 @@ function isMenuRequest(text) {
 // ============================================
 const DOC_HOWTO_REGEX = /\b(kaise|kese|how\s+to|how\s+do|kya\s+hai|what\s+is|kia\s+hai|banta|banti|banate|banana\s+seekh)\b/i;
 const DOC_SLIDES_REGEX = /\b(slides?|slide|ppt|pptx|powerpoint|power\s*point|presentation)\b/i;
+const DOC_WORD_REGEX = /\b(word|docx|ms\s*word|word\s*file|word\s*document)\b/i;
 const DOC_PDF_REGEX = /\b(pdf|makepdf|document|dastavez)\b/i;
 const DOC_WANT_REGEX = /\b(bana\s*do|banao|bana\s*kar|bana\s*ke|bana\s*de|bana|bhej\s*do|bhejo|bhej\s*de|bhej|send\s*do|send|chahiye|chahye|chaiye|likh\s*do|likho|likh|make|create|generate|de\s*do|dedo|kardo|kar\s*do)\b/i;
 const DOC_TOPIC_FILLER_REGEX =
-    /\b(mere\s*liye|mere\s*lie|mujhe|mujhay|muje|please|plz|pls|ek|aik|mera|meri|ek\s*aur|pdf|makepdf|document|dastavez|slides?|ppt|pptx|powerpoint|power\s*point|presentation|file|bana\s*do|banao|bana\s*kar|bana\s*ke|bana\s*de|bana|bhej\s*do|bhejo|bhej\s*de|bhej|send\s*do|send|chahiye|chahye|chaiye|likh\s*do|likho|likh|make|create|generate|de\s*do|dedo|kardo|kar\s*do|par|pe|per|ka|ki|ke|liye|ke\s*liye|on|about|topic)\b/gi;
+    /\b(mere\s*liye|mere\s*lie|mujhe|mujhay|muje|please|plz|pls|ek|aik|mera|meri|ek\s*aur|pdf|makepdf|document|dastavez|slides?|ppt|pptx|powerpoint|power\s*point|presentation|word|docx|ms\s*word|word\s*file|word\s*document|file|bana\s*do|banao|bana\s*kar|bana\s*ke|bana\s*de|bana|bhej\s*do|bhejo|bhej\s*de|bhej|send\s*do|send|chahiye|chahye|chaiye|likh\s*do|likho|likh|make|create|generate|de\s*do|dedo|kardo|kar\s*do|par|pe|per|ka|ki|ke|liye|ke\s*liye|on|about|topic)\b/gi;
 
 function detectDocIntent(text) {
     const t = String(text || "").trim();
     if (!t || t.startsWith(PREFIX)) return null;
     if (DOC_HOWTO_REGEX.test(t)) return null; // "pdf kaise banate hain" is a question, not an order
     const isSlides = DOC_SLIDES_REGEX.test(t);
+    const isWord = DOC_WORD_REGEX.test(t);
     const isPdf = DOC_PDF_REGEX.test(t);
-    if (!isSlides && !isPdf) return null;
+    if (!isSlides && !isWord && !isPdf) return null;
     if (!DOC_WANT_REGEX.test(t)) return null;
-    const kind = isSlides ? "slides" : "pdf";
+    const kind = isSlides ? "slides" : isWord ? "word" : "pdf";
     const topic = t
         .replace(DOC_TOPIC_FILLER_REGEX, " ")
         .replace(/[.,!?;:]+/g, " ")
         .replace(/\s+/g, " ")
         .trim();
     return { kind, topic };
+}
+
+// Natural "is pdf ko word mein convert karo" / "isko ppt bana do" — only
+// fires when the message is about a document (direct attachment or reply)
+// AND names a target format AND has a convert-style verb/preposition.
+const CONVERT_VERB_REGEX =
+    /\b(convert|conver|badal\s*do|badal\s*de|badlo|badal|tabdeel|change\s*karo|change|transform|turn|bana\s*do|banao|banado|kar\s*do|kardo|de\s*do|dedo|chahiye|chahye|bhej\s*do|bhejo)\b/i;
+const CONVERT_TARGET_HINT = /\b(word|docx|pdf|ppt|pptx|powerpoint|slides?|presentation|txt|text)\b/i;
+
+function detectConvertIntent(text, msg) {
+    const t = String(text || "").trim();
+    if (!t || t.startsWith(PREFIX)) return null;
+    if (DOC_HOWTO_REGEX.test(t)) return null;
+    const hasDoc =
+        !!msg?.message?.documentMessage ||
+        !!msg?.message?.extendedTextMessage?.contextInfo?.quotedMessage?.documentMessage;
+    if (!hasDoc) return null;
+    if (!CONVERT_VERB_REGEX.test(t) || !CONVERT_TARGET_HINT.test(t)) return null;
+    return { target: t };
 }
 
 // ============================================
@@ -662,13 +683,16 @@ async function readQuotedContext(msg, from) {
             out.image = { buffer, mime: imgPart.mimetype || "image/jpeg" };
             out.kind = "image";
             console.log(`🖼️ Quoted image read | bytes=${buffer.length} | mime=${out.image.mime}`);
-        } else if (quoted.documentMessage && /pdf/i.test(quoted.documentMessage.mimetype || quoted.documentMessage.fileName || "")) {
-            const buffer = await downloadMediaMessage(fakeMsg, "buffer", {});
-            const commandsModule = require("./commands");
-            const txt = await commandsModule.extractPdfText(buffer);
-            if (txt && txt.trim()) out.text = txt.trim().slice(0, 4000);
-            out.kind = "pdf";
-            console.log(`📄 Quoted PDF read | bytes=${buffer.length} | chars=${(out.text || "").length}`);
+        } else if (quoted.documentMessage && !/^image\//i.test(quoted.documentMessage.mimetype || "")) {
+            const docgen = require("./lib/docgen");
+            const qKind = docgen.detectDocumentKind(quoted.documentMessage.mimetype, quoted.documentMessage.fileName);
+            if (qKind && qKind !== "doc" && qKind !== "ppt") {
+                const buffer = await downloadMediaMessage(fakeMsg, "buffer", {});
+                const txt = await docgen.extractDocumentText(buffer, qKind);
+                if (txt && txt.trim()) out.text = txt.trim().slice(0, 4000);
+                out.kind = qKind;
+                console.log(`📄 Quoted ${qKind.toUpperCase()} read | bytes=${buffer.length} | chars=${(out.text || "").length}`);
+            }
         } else if (quoted.audioMessage) {
             const buffer = await downloadMediaMessage(fakeMsg, "buffer", {});
             const transcript = await transcribeVoice(buffer);
@@ -713,6 +737,15 @@ async function getAiReply(text, from, sock, msg) {
     const commandsModule = require("./commands");
     let systemPrompt = await commandsModule.buildSystemPrompt(config.AI_PERSONA || "", text, true);
     if (name) systemPrompt += `\n\nThe user's name in this chat is "${name}" — you were told this earlier, use it naturally when it fits.`;
+    // Auto-learn: style profile + past corrections for this chat (bounded).
+    try {
+        const styleHint = memory.getStyleHint(from);
+        if (styleHint) systemPrompt += `\n\n${styleHint}`;
+        const lessons = memory.getLessons(from, 4);
+        if (lessons.length) {
+            systemPrompt += "\n\nLessons from earlier chats (do NOT repeat these mistakes):\n" + lessons.map((l) => "- " + String(l).slice(0, 240)).join("\n").slice(0, 900);
+        }
+    } catch { /* learning hints are optional */ }
 
     // If this message is a reply to an earlier message (quoted/swipe-reply),
     // tell the AI what that earlier message said so it actually understands
@@ -1299,6 +1332,61 @@ async function startBotInner() {
             return;
         }
 
+        // Documents (PDF / Word / PPT / TXT) sent without a command: read the
+        // actual text and reply (summarize, or answer the caption question).
+        // Image-type documents are handled above by the vision block.
+        const plainDocMessage =
+            !imagePart && msg.message.documentMessage &&
+            !/^image\//i.test(msg.message.documentMessage.mimetype || "")
+                ? msg.message.documentMessage
+                : null;
+        if (
+            plainDocMessage &&
+            canConverse &&
+            !msg.key.fromMe &&
+            !text.trim().startsWith(PREFIX) &&
+            (config.CHATBOT === "on" || config.CHATBOT === "true" || config.CHATBOT === true)
+        ) {
+            try {
+                const docgen = require("./lib/docgen");
+                const docKind = docgen.detectDocumentKind(plainDocMessage.mimetype, plainDocMessage.fileName);
+                const docName = plainDocMessage.fileName || "document";
+                if (docKind === "doc" || docKind === "ppt") {
+                    await sock.sendMessage(from, {
+                        text: `📄 *${docName}* purani .doc/.ppt format mein hai — ise Word/PPT mein .docx/.pptx ke tor par save kar ke bhejein, phir main parh sakunga.`,
+                    }, { quoted: msg }).catch(() => {});
+                    return;
+                }
+                if (docKind) {
+                    await sock.sendPresenceUpdate("composing", from).catch(() => {});
+                    const buffer = await downloadMediaMessage(msg, "buffer", {});
+                    const docText = String(await docgen.extractDocumentText(buffer, docKind) || "").trim();
+                    console.log(`📄 Document read | from=${from} | kind=${docKind} | name=${docName} | bytes=${buffer.length} | chars=${docText.length}`);
+                    if (!docText) {
+                        await sock.sendMessage(from, {
+                            text: `📄 *${docName}* mil gayi lekin us mein text nahi hai (shayad scanned images hain). Screenshot bhejein to main parh lunga.`,
+                        }, { quoted: msg }).catch(() => {});
+                        return;
+                    }
+                    const caption = text.trim();
+                    const clipped = docText.slice(0, 6000);
+                    const ask = caption
+                        ? `[User ne ye ${docKind.toUpperCase()} document "${docName}" bheja hai. Document ka text:\n"""${clipped}"""\n]\nUser ka sawal/caption: ${caption}`
+                        : `[User ne ye ${docKind.toUpperCase()} document "${docName}" bheja hai. Document ka text:\n"""${clipped}"""\n]\nUser ne koi caption nahi likha. Is document ka chhota summary aur main points Roman Urdu mein dein (agar document English ho to English mein summary de sakte hain).`;
+                    const answer = await getAiReply(ask, from, sock, null);
+                    if (answer) {
+                        await sock.sendMessage(from, { text: answer }, { quoted: msg });
+                    } else {
+                        await sock.sendMessage(from, { text: `📄 *${docName}* parh liya (${docText.length} characters). Summary generate nahi ho saka.` }, { quoted: msg });
+                    }
+                }
+            } catch (err) {
+                console.log("Document read error:", err.message);
+                await sock.sendMessage(from, { text: `📄 Document read nahi ho saka: ${err.message}` }, { quoted: msg }).catch(() => {});
+            }
+            return;
+        }
+
         if (!text.startsWith(PREFIX)) {
             // Check if this is a reply picking a number from a YouTube search
             // results list (from .yt / .audio / .video / AI song requests).
@@ -1446,6 +1534,8 @@ async function startBotInner() {
                     const commandsModule = require("./commands");
                     if (entry.kind === "pdf") {
                         await commandsModule.makePdfFromTopic(sock, { from, msg, config, topic: text.trim() });
+                    } else if (entry.kind === "word") {
+                        await commandsModule.makeWordFromTopic(sock, { from, msg, config, topic: text.trim() });
                     } else {
                         await commandsModule.makeSlidesFromTopic(sock, { from, msg, config, topic: text.trim() });
                     }
@@ -1533,6 +1623,15 @@ async function startBotInner() {
 
             // Natural "pdf bana do" / "slides bhej do" — actually builds and
             // sends the PDF/PPTX instead of only talking about it.
+            // Convert first: "is document ko word mein convert karo" is a
+            // conversion order, not a request for a brand-new document.
+            const convertIntent = detectConvertIntent(text, msg);
+            if (canConverse && !msg.key.fromMe && text.trim() && convertIntent) {
+                const commandsModule = require("./commands");
+                await commandsModule.convertDocumentFlow(sock, { from, msg, config, target: convertIntent.target });
+                return;
+            }
+
             const docIntent = detectDocIntent(text);
             if (canConverse && !msg.key.fromMe && text.trim() && docIntent) {
                 const commandsModule = require("./commands");
@@ -1541,6 +1640,8 @@ async function startBotInner() {
                 if (topic && topic.length >= 2 && !DOC_STOPWORDS.test(topic)) {
                     if (docIntent.kind === "pdf") {
                         await commandsModule.makePdfFromTopic(sock, { from, msg, config, topic });
+                    } else if (docIntent.kind === "word") {
+                        await commandsModule.makeWordFromTopic(sock, { from, msg, config, topic });
                     } else {
                         await commandsModule.makeSlidesFromTopic(sock, { from, msg, config, topic });
                     }
@@ -1553,7 +1654,9 @@ async function startBotInner() {
                     await sock.sendMessage(from, {
                         text: docIntent.kind === "pdf"
                             ? "📄 Zaroor! Kis topic par PDF banaun? Topic likh dein."
-                            : "📊 Zaroor! Kis topic par slides banaun? Topic likh dein.",
+                            : docIntent.kind === "word"
+                                ? "📝 Zaroor! Kis topic par Word file banaun? Topic likh dein."
+                                : "📊 Zaroor! Kis topic par slides banaun? Topic likh dein.",
                     }, { quoted: msg });
                 }
                 return;

@@ -1078,6 +1078,30 @@ const AI_TOOLS = [
             },
         },
     },
+    {
+        type: "function",
+        function: {
+            name: "make_word",
+            description: "Create a brand-new Microsoft Word document (.docx) about any topic and send it as a WhatsApp document file.",
+            parameters: {
+                type: "object",
+                properties: { topic: { type: "string", description: "What the Word document should be about" } },
+                required: ["topic"],
+            },
+        },
+    },
+    {
+        type: "function",
+        function: {
+            name: "convert_document",
+            description: "Convert a document the user sent or quoted (PDF, Word .docx, PowerPoint .pptx, TXT) into another format: word, pdf, ppt or txt.",
+            parameters: {
+                type: "object",
+                properties: { format: { type: "string", description: "Target format: word, pdf, ppt or txt" } },
+                required: ["format"],
+            },
+        },
+    },
 ];
 
 // Commands that must NEVER be reachable through free-form AI tool-calling,
@@ -1263,6 +1287,18 @@ async function runAiTool(sock, { from, msg, config }, toolName, toolArgs) {
                     ? `Slides (.pptx) ban kar bhej diye (${r.fileName}, ${r.bytes} bytes, message id ${r.id || "?"}).`
                     : `Slides NAHI ban sakin — error: ${r.error}. User ko batao ke slides nahi bane, claim mat karo.`;
             }
+            case "make_word": {
+                const r = await makeWordFromTopic(sock, { from, msg, config, topic: (toolArgs.topic || toolArgs.query || "").trim() });
+                return r.ok
+                    ? `Word file (.docx) ban kar bhej di (${r.fileName}, ${r.bytes} bytes, message id ${r.id || "?"}).`
+                    : `Word file NAHI ban saki — error: ${r.error}. User ko batao ke Word file nahi bani, claim mat karo.`;
+            }
+            case "convert_document": {
+                const r = await convertDocumentFlow(sock, { from, msg, config, target: (toolArgs.format || toolArgs.target || toolArgs.query || "").trim() });
+                return r.ok
+                    ? `Document convert ho kar bhej diya (${r.fileName}, ${r.bytes} bytes, message id ${r.id || "?"}).`
+                    : `Convert NAHI ho saka — reason: ${r.error}. User ko sach batao, claim mat karo.`;
+            }
             default:
                 return "Yeh tool mojood nahi.";
         }
@@ -1282,7 +1318,7 @@ const KNOWN_TOOL_NAMES = [
     "get_prayer_times", "get_qibla_direction", "get_hijri_date", "get_quran_ayat",
     "get_hadith", "get_dua", "tasbeeh_counter", "get_asmaulhusna", "get_sehri_iftar",
     "set_azaan_reminder", "search_pdf_book", "solve_homework", "run_bot_command",
-    "make_pdf", "make_slides",
+    "make_pdf", "make_slides", "make_word", "convert_document",
 ];
 
 // Some models occasionally print a fake/malformed function-call as plain
@@ -1606,15 +1642,115 @@ async function makeSlidesFromTopic(sock, { from, msg, config, topic }) {
     }
 }
 
+// .word / .docx <topic> — AI writes the content, docgen packs a real .docx.
+async function makeWordFromTopic(sock, { from, msg, config, topic }) {
+    if (!topic) {
+        await sock.sendMessage(from, { text: "❓ Kis topic ki Word file banani hai? Example: *.word Pakistan ki history*" }, { quoted: msg });
+        return { ok: false, error: "topic missing" };
+    }
+    if (groq.getKeys().length === 0) {
+        await sock.sendMessage(from, { text: "⚠️ API key set nahi hai." }, { quoted: msg });
+        return { ok: false, error: "API key set nahi hai" };
+    }
+    await sock.sendMessage(from, { text: "📝 Word file bana raha hoon, thoda wait karein..." }, { quoted: msg });
+    try {
+        const systemPrompt =
+            "You are a professional document writer. Write a complete, well-structured document about the user's topic. " +
+            "Write in Roman Urdu (Latin script) or English. " +
+            "Format strictly as plain text lines: first line '# Title', section headings on their own line starting with '## ', bullet points starting with '- ', and short paragraphs. " +
+            "No markdown bold, no tables, no links. Length: 700-1200 words, detailed and accurate.";
+        const raw = await aiGenerateText(systemPrompt, "Topic: " + topic);
+        if (!raw) throw new Error("AI se content nahi mila.");
+        const titleMatch = raw.match(/^#\s*(.+)$/m);
+        const title = (titleMatch ? titleMatch[1] : topic).replace(/[*_#]/g, "").trim().slice(0, 90);
+        const body = raw.replace(/^#\s*.+$/m, "").trim();
+        const buffer = await docgen.buildDocxBuffer({
+            title,
+            subtitle: "Tasmee Advanced Smart AI Assistant · " + getPakistanDateTimeString(),
+            body,
+        });
+        const fileName = safeFileStem(title) + ".docx";
+        const sent = await sock.sendMessage(from, {
+            document: buffer,
+            mimetype: docgen.DOCX_MIME,
+            fileName,
+            caption: "📝 *" + title + "*",
+        }, { quoted: msg });
+        console.log(`📝 Word sent | file=${fileName} | bytes=${buffer.length} | id=${sent?.key?.id || "?"}`);
+        return { ok: true, fileName, bytes: buffer.length, id: sent?.key?.id };
+    } catch (err) {
+        console.log("❌ Word banane mein error:", err.message);
+        await sock.sendMessage(from, { text: "❌ Word file nahi ban saki: " + err.message }, { quoted: msg });
+        return { ok: false, error: err.message };
+    }
+}
+
+// Maps whatever the user typed ("word", "docx", "ppt", "pdf", "txt") to a
+// docgen target kind. Returns null when nothing recognisable was given.
+function parseConvertTarget(text) {
+    const t = String(text || "").toLowerCase();
+    if (/\b(word|docx|doc|ms\s*word)\b/.test(t)) return "docx";
+    if (/\b(ppt|pptx|slides?|powerpoint|power\s*point|presentation)\b/.test(t)) return "pptx";
+    if (/\b(pdf)\b/.test(t)) return "pdf";
+    if (/\b(txt|text)\b/.test(t)) return "txt";
+    return null;
+}
+
+const CONVERT_TARGET_LABEL = { docx: "Word (.docx)", pdf: "PDF", pptx: "PowerPoint (.pptx)", txt: "Text (.txt)" };
+
+// .convert <word|pdf|ppt|txt> on a document (caption or reply) → converts it.
+async function convertDocumentFlow(sock, { from, msg, config, target }) {
+    const targetMsg = getTargetDocumentMessage(msg);
+    if (!targetMsg) {
+        await sock.sendMessage(from, {
+            text: "📄 Convert karne ke liye PDF/Word/PPT bhejein aur us pe *.convert word* / *.convert pdf* / *.convert ppt* / *.convert txt* likhein (ya document ke caption mein likhein).",
+        }, { quoted: msg });
+        return { ok: false, error: "koi document nahi mila" };
+    }
+    const toKind = parseConvertTarget(target);
+    if (!toKind) {
+        await sock.sendMessage(from, { text: "❓ Kis format mein convert karna hai? Options: *word*, *pdf*, *ppt*, *txt*" }, { quoted: msg });
+        return { ok: false, error: "target format missing" };
+    }
+    const doc = targetMsg.message.documentMessage || {};
+    const fromKind = docgen.detectDocumentKind(doc.mimetype, doc.fileName);
+    if (!fromKind) {
+        await sock.sendMessage(from, { text: "❌ Ye document type samajh nahi aaya (sirf PDF, DOCX, PPTX, TXT)." }, { quoted: msg });
+        return { ok: false, error: "unsupported source" };
+    }
+    if (fromKind === toKind) {
+        await sock.sendMessage(from, { text: `ℹ️ Ye file pehle se hi ${CONVERT_TARGET_LABEL[toKind]} hai.` }, { quoted: msg });
+        return { ok: false, error: "already same format" };
+    }
+    try {
+        await sock.sendMessage(from, { text: `🔄 ${fromKind.toUpperCase()} → ${CONVERT_TARGET_LABEL[toKind]} convert kar raha hoon...` }, { quoted: msg });
+        const buffer = await downloadMediaMessage(targetMsg, "buffer", {});
+        const baseName = String(doc.fileName || "document").replace(/\.[^.]+$/, "");
+        const out = await docgen.convertDocument({ buffer, fromKind, toKind, title: baseName });
+        const sent = await sock.sendMessage(from, {
+            document: out.buffer,
+            mimetype: out.mime,
+            fileName: out.fileName,
+            caption: `✅ ${fromKind.toUpperCase()} → ${CONVERT_TARGET_LABEL[toKind]}`,
+        }, { quoted: msg });
+        console.log(`🔄 Converted | ${fromKind}->${toKind} | file=${out.fileName} | bytes=${out.buffer.length} | id=${sent?.key?.id || "?"}`);
+        return { ok: true, fileName: out.fileName, bytes: out.buffer.length, id: sent?.key?.id };
+    } catch (err) {
+        console.log("❌ Convert error:", err.message);
+        await sock.sendMessage(from, { text: "❌ Convert nahi ho saka: " + err.message }, { quoted: msg });
+        return { ok: false, error: err.message };
+    }
+}
+
 // Menu categories (old layout restored). Every command is listed by name;
 // any command added later but not listed here is auto-appended under "MORE".
 const MENU_CATEGORIES = {
-    "🤖 AI & SMART": ["ai", "search", "translate", "shayari", "joke", "quote"],
+    "🤖 AI & SMART": ["ai", "search", "translate", "shayari", "joke", "quote", "learn"],
     "📥 DOWNLOAD": ["yt", "audio", "video", "tiktok", "pinterest", "instagram", "facebook", "twitter", "statusdl", "pdfsearch"],
     "🎨 MEDIA": ["sticker", "toimg", "tts", "text", "image", "analyze", "imgurl"],
     "🕌 ISLAMIC": ["prayertimes", "qibla", "hijri", "quran", "hadith", "dua", "tasbeeh", "asmaulhusna", "sehriiftar", "azaan"],
     "📚 EDUCATION": ["pdf", "pdfsummary", "homework", "ocr"],
-    "📄 DOCUMENTS": ["makepdf", "slides"],
+    "📄 DOCUMENTS": ["makepdf", "slides", "word", "convert"],
     "🌦️ LIVE INFO": ["weather", "news", "cricket", "petrol", "gold", "currency", "define"],
     "🎉 FUN": ["truthordare", "compatibility", "riddle", "poll"],
     "🛠️ UTILITY": ["qr", "calc", "remind", "clearchat"],
@@ -3736,6 +3872,50 @@ const allCommands = [
             await makeSlidesFromTopic(sock, { from, msg, config, topic });
         },
     },
+    {
+        name: "word",
+        aliases: ["docx", "makeword"],
+        description: "Kisi bhi topic ki Microsoft Word file (.docx) banata hai. Usage: .word <topic>",
+        async execute(sock, { from, args, msg, config }) {
+            const topic = args.join(" ").trim();
+            if (!topic) {
+                await sock.sendMessage(from, { text: "❓ Kis topic ki Word file banani hai? Example: *.word Pakistan ki history*" }, { quoted: msg });
+                return;
+            }
+            await makeWordFromTopic(sock, { from, msg, config, topic });
+        },
+    },
+    {
+        name: "convert",
+        aliases: ["conv", "toformat"],
+        description: "PDF/Word/PPT/TXT ko doosri format mein convert karta hai. Document reply karein ya caption mein likhein: .convert word | pdf | ppt | txt",
+        async execute(sock, { from, args, msg, config }) {
+            const target = args.join(" ").trim() || (msg.message?.documentMessage?.caption || "");
+            await convertDocumentFlow(sock, { from, msg, config, target });
+        },
+    },
+    {
+        name: "learn",
+        aliases: ["teach", "seekh"],
+        description: "Bot ko koi baat/rule sikhayein jo wo aage yaad rakhe. Usage: .learn <baat> (owner ki note sab ke liye, baqi ki apne liye)",
+        async execute(sock, { from, args, msg, config }) {
+            const note = args.join(" ").trim();
+            if (!note) {
+                await sock.sendMessage(from, { text: "🧠 Bot ko kya sikhana hai? Example: *.learn hamesha jawab chhota aur Roman Urdu mein dena*" }, { quoted: msg });
+                return;
+            }
+            const owner = isOwner(msg, config);
+            const ok = memory.learnNote(from, note, owner);
+            if (ok) {
+                const stats = memory.getLearnedStats();
+                await sock.sendMessage(from, {
+                    text: `🧠 Sikh liya! ${owner ? "(sab users ke liye)" : "(sirf aapke liye)"}\n📌 "${note.slice(0, 200)}"\n📊 Total lessons: ${stats.lessons} personal + ${stats.global} global`,
+                }, { quoted: msg });
+            } else {
+                await sock.sendMessage(from, { text: "ℹ️ Ye baat pehle se sikhi hui hai." }, { quoted: msg });
+            }
+        },
+    },
 ];
 
 // Fallback: never let a command vanish from the menu if it wasn't categorised.
@@ -3769,3 +3949,6 @@ module.exports.sanitizeAiText = sanitizeAiText;
 module.exports.extractPdfText = extractPdfText;
 module.exports.makePdfFromTopic = makePdfFromTopic;
 module.exports.makeSlidesFromTopic = makeSlidesFromTopic;
+module.exports.makeWordFromTopic = makeWordFromTopic;
+module.exports.convertDocumentFlow = convertDocumentFlow;
+module.exports.parseConvertTarget = parseConvertTarget;

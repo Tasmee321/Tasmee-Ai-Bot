@@ -151,6 +151,8 @@ config.env
 session_backups/
 # 24h chat memory + runtime state
 data/memory.json
+# Auto-learn store (per-user style + lessons learned from chats)
+data/learned.json
 # yt-dlp cookies (may contain logged-in YouTube session cookies)
 cookies.txt
 # Local Whisper model cache (downloaded on first voice note)
