@@ -48,6 +48,18 @@ async function runYtSelfTest() {
                 45000
             );
             console.log("🧪 YT selftest | yt-dlp simulate:", r.ok ? `OK ${r.out.trim().slice(0, 120)}` : `FAIL ${String(r.detail).slice(0, 300)}`);
+            if (!r.ok) {
+                const wlines = String(r.err || "").split("\n").filter((l) => /WARNING|ERROR|jsc|pot/i.test(l)).slice(0, 8).join(" || ");
+                console.log("🧪 YT selftest | simulate warn:", wlines.slice(0, 900));
+            }
+            // Datacenter IPs: YouTube wants a PO token for most clients. Ask
+            // yt-dlp to also list formats that have no PO token attached.
+            const rp = await binaries.runCheck(
+                yt.command,
+                [...cArgs, "--simulate", "--no-playlist", "--extractor-args", "youtube:player_client=web;formats=missing_pot", "--print", "%(title)s | %(format_id)s", "https://www.youtube.com/watch?v=y3RhoAQXJ8I"],
+                45000
+            );
+            console.log("🧪 YT selftest | missing_pot simulate:", rp.ok ? `OK ${rp.out.trim().slice(0, 120)}` : `FAIL ${String(rp.detail).replace(/\s+/g, " ").slice(-300)}`);
             // Diagnostic: which video formats did YouTube actually hand out?
             const rf = await binaries.runCheck(
                 yt.command,
@@ -83,7 +95,7 @@ async function runYtSelfTest() {
             const stOut = path.join(stDir, "selftest_yt.%(ext)s");
             const r = await binaries.runCheck(
                 yt.command,
-                [...cArgs, "--no-playlist", "--no-warnings", "--extractor-args", "youtube:player_client=web", "-f", "bestaudio/best", "-x", "--audio-format", "mp3", "--audio-quality", "0", "-o", stOut, "https://www.youtube.com/watch?v=y3RhoAQXJ8I"],
+                [...cArgs, "--no-playlist", "--no-warnings", "--extractor-args", "youtube:player_client=web;formats=missing_pot", "-f", "bestaudio/best", "-x", "--audio-format", "mp3", "--audio-quality", "0", "-o", stOut, "https://www.youtube.com/watch?v=y3RhoAQXJ8I"],
                 150000
             );
             let got = "";
