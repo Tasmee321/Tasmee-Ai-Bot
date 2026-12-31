@@ -44,10 +44,18 @@ async function runYtSelfTest() {
         if (yt) {
             const r = await binaries.runCheck(
                 yt.command,
-                [...cArgs, "--simulate", "--no-warnings", "--no-playlist", "--print", "%(title)s | %(format_id)s", "https://www.youtube.com/watch?v=y3RhoAQXJ8I"],
+                [...cArgs, "--simulate", "--no-playlist", "--print", "%(title)s | %(format_id)s", "https://www.youtube.com/watch?v=y3RhoAQXJ8I"],
                 45000
             );
             console.log("🧪 YT selftest | yt-dlp simulate:", r.ok ? `OK ${r.out.trim().slice(0, 120)}` : `FAIL ${String(r.detail).slice(0, 300)}`);
+            // Diagnostic: which video formats did YouTube actually hand out?
+            const rf = await binaries.runCheck(
+                yt.command,
+                [...cArgs, "--no-playlist", "--no-warnings", "--extractor-args", "youtube:player_client=web", "-F", "https://www.youtube.com/watch?v=y3RhoAQXJ8I"],
+                45000
+            );
+            const fmtLines = String(rf.out || "").split("\n").filter((l) => /^\s*\d+\s+\S+/.test(l)).slice(0, 6).join(" ; ");
+            console.log("🧪 YT selftest | web formats:", rf.ok ? `${fmtLines.slice(0, 400) || "(none listed)"}` : `FAIL ${String(rf.detail).replace(/\s+/g, " ").slice(-200)}`);
         }
         try {
             const t0 = Date.now();
@@ -58,7 +66,7 @@ async function runYtSelfTest() {
         }
         // Which yt-dlp player clients pass YouTube's bot check from THIS server IP?
         if (yt) {
-            const clients = ["android", "tv", "ios", "android_vr", "tv_simply", "web_safari", "mweb", "web_embedded"];
+            const clients = ["web", "android_vr", "tv", "ios"];
             for (const pc of clients) {
                 const r = await binaries.runCheck(
                     yt.command,
