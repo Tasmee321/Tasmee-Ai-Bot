@@ -713,6 +713,9 @@ async function startBotInner() {
 
         if (qr) {
             latestQR = qr;
+            // Fresh QR means the socket is healthy — don't let repeated
+            // 20s QR expiries push the reconnect backoff up to 60s.
+            reconnectAttempts = 0;
             if (!qrLogged) {
                 qrLogged = true;
                 console.log("📱 QR mil gaya — /qr (scan) ya /pair?number=923... kholo");
@@ -746,7 +749,13 @@ async function startBotInner() {
             }
 
             reconnectAttempts++;
-            const delay = Math.min(RECONNECT_BASE_DELAY_MS * 2 ** (reconnectAttempts - 1), RECONNECT_MAX_DELAY_MS);
+            // While still unlinked (QR/pair mode), every close is just the
+            // 20s QR timeout — reconnect fast so a fresh QR appears quickly.
+            const stillUnlinked = !(sock.authState.creds.registered || sock.authState.creds.me?.id);
+            if (stillUnlinked) reconnectAttempts = 0;
+            const delay = stillUnlinked
+                ? 1000
+                : Math.min(RECONNECT_BASE_DELAY_MS * 2 ** (reconnectAttempts - 1), RECONNECT_MAX_DELAY_MS);
             console.log(`Connection band ho gayi. ${Math.round(delay / 1000)}s mein reconnect karunga (attempt ${reconnectAttempts})...`);
             scheduleReconnect(delay);
         } else if (connection === "open") {
@@ -1510,6 +1519,65 @@ const http = require("http");
 const PORT = process.env.PORT || 9090;
 const BOOTSTRAP_MODE = !(config.SESSION_ID || process.env.SESSION_ID);
 
+function serveQrPage(res, linkToken, config) {
+    const pairHref = `/pair?number=${encodeURIComponent(normalizePairNumber(config.OWNER_NUMBER || ""))}&token=${encodeURIComponent(linkToken)}`;
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
+    return res.end(`<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tasmee AI - WhatsApp QR</title>
+<style>
+body{font-family:system-ui,Segoe UI,Arial,sans-serif;background:#0b0f14;color:#e6edf3;display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:16px;text-align:center}
+h2{margin:0 0 14px;font-size:18px;font-weight:600}
+#qr{width:300px;height:300px;background:#fff;border-radius:12px;padding:10px;box-sizing:border-box}
+#msg{margin-top:10px;font-size:14px;opacity:.85;min-height:20px}
+a{color:#58a6ff}
+.hint{margin-top:8px;font-size:13px;opacity:.65;max-width:340px}
+</style></head>
+<body>
+<h2>Tasmee Advanced Smart AI - WhatsApp Link</h2>
+<img id="qr" alt="QR loading...">
+<div id="msg">QR load ho raha hai...</div>
+<div class="hint">Page khud har 12 second me QR refresh karta hai. WhatsApp &gt; Linked Devices &gt; Link a device se foran scan karo.</div>
+<div class="hint">QR scan na ho to: <a href="${pairHref}">Pairing code se link karo</a></div>
+<script>
+const TOKEN = ${JSON.stringify(linkToken)};
+const img = document.getElementById("qr");
+const msg = document.getElementById("msg");
+let busy = false;
+let timer = null;
+async function load() {
+  if (busy) return;
+  busy = true;
+  try {
+    const r = await fetch("/qr?png=1&token=" + encodeURIComponent(TOKEN) + "&t=" + Date.now(), { cache: "no-store" });
+    const ct = r.headers.get("content-type") || "";
+    if (ct.startsWith("image/")) {
+      const blob = await r.blob();
+      if (img.dataset.url) URL.revokeObjectURL(img.dataset.url);
+      const u = URL.createObjectURL(blob);
+      img.dataset.url = u;
+      img.src = u;
+      img.style.display = "block";
+      msg.textContent = "QR fresh hai - abhi scan karo (12s me dobara refresh hoga)";
+      schedule(12000);
+    } else {
+      const t = await r.text();
+      img.style.display = "none";
+      msg.textContent = t;
+      schedule(3000);
+    }
+  } catch (e) {
+    msg.textContent = "Network error: " + e.message + " - retry ho raha hai...";
+    schedule(3000);
+  }
+  busy = false;
+}
+function schedule(ms) { if (timer) clearTimeout(timer); timer = setTimeout(load, ms); }
+load();
+</script></body></html>`);
+}
+
+
 http.createServer(async (req, res) => {
     const url = new URL(req.url, `http://${req.headers.host}`);
 
@@ -1522,6 +1590,12 @@ http.createServer(async (req, res) => {
     }
 
     if (BOOTSTRAP_MODE && url.pathname === "/qr") {
+        // ?png=1 -> raw QR image (used by the auto-refresh page below and by
+        // scripts). Anything else -> an HTML page that reloads the QR every
+        // 12s, because WhatsApp QR codes expire after ~20s and a static PNG
+        // just shows "QR expired" on the phone.
+        const wantsPng = url.searchParams.get("png") === "1";
+        if (!wantsPng) return serveQrPage(res, linkToken, config);
         if (!sockRef) {
             res.writeHead(200, { "Content-Type": "text/plain" });
             return res.end("Bot is still starting up, refresh this page in a few seconds.");
@@ -1537,7 +1611,7 @@ http.createServer(async (req, res) => {
         try {
             const QRCode = require("qrcode");
             const pngBuffer = await QRCode.toBuffer(latestQR, { width: 320 });
-            res.writeHead(200, { "Content-Type": "image/png", "Refresh": "20" });
+            res.writeHead(200, { "Content-Type": "image/png", "Cache-Control": "no-store" });
             return res.end(pngBuffer);
         } catch (err) {
             res.writeHead(500, { "Content-Type": "text/plain" });
