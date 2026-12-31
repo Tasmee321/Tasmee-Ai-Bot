@@ -630,6 +630,58 @@ function getQuotedText(msg) {
     );
 }
 
+// Full context of the message being replied to: text, and — when the quoted
+// message is an image/screenshot, PDF or voice note — the actual media read
+// from WhatsApp so the AI can see/read it (not just the caption).
+async function readQuotedContext(msg, from) {
+    const contextInfo =
+        msg.message?.extendedTextMessage?.contextInfo ||
+        msg.message?.imageMessage?.contextInfo ||
+        msg.message?.videoMessage?.contextInfo ||
+        msg.message?.audioMessage?.contextInfo ||
+        msg.message?.documentMessage?.contextInfo ||
+        msg.message?.buttonsResponseMessage?.contextInfo ||
+        msg.message?.listResponseMessage?.contextInfo;
+    const quoted = contextInfo?.quotedMessage;
+    if (!quoted) return null;
+
+    const out = { text: getQuotedText(msg), image: null, kind: "text" };
+    const fakeMsg = {
+        key: {
+            remoteJid: from,
+            id: contextInfo.stanzaId || `quoted_${Date.now()}`,
+            fromMe: false,
+            participant: contextInfo.participant,
+        },
+        message: quoted,
+    };
+    const imgPart = quoted.imageMessage || (quoted.documentMessage && /^image\//i.test(quoted.documentMessage.mimetype || "") ? quoted.documentMessage : null);
+    try {
+        if (imgPart) {
+            const buffer = await downloadMediaMessage(fakeMsg, "buffer", {});
+            out.image = { buffer, mime: imgPart.mimetype || "image/jpeg" };
+            out.kind = "image";
+            console.log(`🖼️ Quoted image read | bytes=${buffer.length} | mime=${out.image.mime}`);
+        } else if (quoted.documentMessage && /pdf/i.test(quoted.documentMessage.mimetype || quoted.documentMessage.fileName || "")) {
+            const buffer = await downloadMediaMessage(fakeMsg, "buffer", {});
+            const commandsModule = require("./commands");
+            const txt = await commandsModule.extractPdfText(buffer);
+            if (txt && txt.trim()) out.text = txt.trim().slice(0, 4000);
+            out.kind = "pdf";
+            console.log(`📄 Quoted PDF read | bytes=${buffer.length} | chars=${(out.text || "").length}`);
+        } else if (quoted.audioMessage) {
+            const buffer = await downloadMediaMessage(fakeMsg, "buffer", {});
+            const transcript = await transcribeVoice(buffer);
+            if (transcript) out.text = transcript;
+            out.kind = "audio";
+            console.log(`🎙️ Quoted voice note read | bytes=${buffer.length} | chars=${(transcript || "").length}`);
+        }
+    } catch (err) {
+        console.log("Quoted media read error:", err.message);
+    }
+    return out;
+}
+
 // WhatsApp pairing codes need the full international number, digits only.
 // Accepts 03216452407, 923216452407, +92 321 6452407, 0092...
 function normalizePairNumber(raw) {
@@ -665,11 +717,33 @@ async function getAiReply(text, from, sock, msg) {
     // If this message is a reply to an earlier message (quoted/swipe-reply),
     // tell the AI what that earlier message said so it actually understands
     // what "yeh", "iska", "isko" etc. are pointing at instead of guessing.
-    const quotedText = msg ? getQuotedText(msg) : null;
+    // A quoted screenshot / PDF / voice note is downloaded and read too.
+    const quotedCtx = msg ? await readQuotedContext(msg, from) : null;
+    const quotedText = quotedCtx?.text || null;
     if (quotedText) {
         systemPrompt += `\n\nThe user is replying directly to an earlier message in the chat. That earlier (quoted) message said: "${quotedText}"\nUse it as context to understand what the user's new message is referring to.`;
     }
     const aiInputText = quotedText ? `[Reply to: "${quotedText}"]\n${text}` : text;
+
+    // Quoted screenshot / image: the model must actually SEE it.
+    if (quotedCtx?.image) {
+        try {
+            const visionPrompt = [
+                systemPrompt.slice(0, 2500),
+                "The user replied to an IMAGE (screenshot/photo) on WhatsApp. The image is attached.",
+                "1) First transcribe ALL text visible in the image accurately (Urdu, English, Punjabi, numbers — keep original script).",
+                "2) Then answer the user's message below using what the image shows.",
+                `User's message: "${text}"`,
+            ].join("\n\n");
+            const data = await groq.groqVisionChat(quotedCtx.image.buffer.toString("base64"), visionPrompt, quotedCtx.image.mime);
+            answer = commandsModule.sanitizeAiText(data?.choices?.[0]?.message?.content || "") || null;
+            if (answer) memory.remember(from, text, answer);
+            return answer;
+        } catch (err) {
+            console.log("Quoted image vision error:", err.message);
+            // fall through to the normal text path
+        }
+    }
 
     let answer = null;
     try {
@@ -1042,6 +1116,7 @@ async function startBotInner() {
             msg.message.extendedTextMessage?.text ||
             msg.message.imageMessage?.caption ||
             msg.message.videoMessage?.caption ||
+            msg.message.documentMessage?.caption ||
             "";
 
         // Meta-AI style group behaviour: in a group the assistant only speaks
@@ -1055,6 +1130,8 @@ async function startBotInner() {
             msg.message.extendedTextMessage?.contextInfo ||
             msg.message.imageMessage?.contextInfo ||
             msg.message.videoMessage?.contextInfo ||
+            msg.message.documentMessage?.contextInfo ||
+            msg.message.audioMessage?.contextInfo ||
             {};
         const mentionedInGroup = (ctxInfo.mentionedJid || []).some(sameBotNumber);
         const repliedToBotInGroup = sameBotNumber(ctxInfo.participant);
@@ -1175,10 +1252,19 @@ async function startBotInner() {
         // Screenshots / photos: read the image (OCR + short description) and
         // reply, private chats only. A caption starting with the command
         // prefix is left for the normal command router below.
+        // Screenshots/photos arrive as imageMessage, or as a document with an
+        // image/* mimetype (phone "send as document" keeps the PNG lossless).
+        // In groups the bot only reads them when it was addressed.
         const imageMessage = msg.message.imageMessage;
+        const docImageMessage =
+            !imageMessage && msg.message.documentMessage &&
+            /^image\//i.test(msg.message.documentMessage.mimetype || "")
+                ? msg.message.documentMessage
+                : null;
+        const imagePart = imageMessage || docImageMessage;
         if (
-            imageMessage &&
-            !isGroup &&
+            imagePart &&
+            canConverse &&
             !msg.key.fromMe &&
             !text.trim().startsWith(PREFIX) &&
             (config.CHATBOT === "on" || config.CHATBOT === "true" || config.CHATBOT === true)
@@ -1187,8 +1273,8 @@ async function startBotInner() {
                 await sock.sendPresenceUpdate("composing", from).catch(() => {});
                 const buffer = await downloadMediaMessage(msg, "buffer", {});
                 const base64 = buffer.toString("base64");
-                const mime = imageMessage.mimetype || "image/jpeg";
-                const caption = (imageMessage.caption || "").trim();
+                const mime = imagePart.mimetype || "image/jpeg";
+                const caption = (imagePart.caption || "").trim();
                 console.log(`🖼️ Image read | from=${from} | mime=${mime} | bytes=${buffer.length}`);
                 const prompt = [
                     "You are Tasmee Advanced Smart AI Assistant reading an image sent on WhatsApp.",

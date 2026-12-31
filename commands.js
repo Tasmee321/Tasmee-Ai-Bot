@@ -3766,5 +3766,6 @@ module.exports.AI_TOOLS = AI_TOOLS;
 module.exports.runAiTool = runAiTool;
 module.exports.MENU_CATEGORIES = MENU_CATEGORIES;
 module.exports.sanitizeAiText = sanitizeAiText;
+module.exports.extractPdfText = extractPdfText;
 module.exports.makePdfFromTopic = makePdfFromTopic;
 module.exports.makeSlidesFromTopic = makeSlidesFromTopic;
