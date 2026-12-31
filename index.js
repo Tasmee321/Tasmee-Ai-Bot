@@ -48,6 +48,25 @@ async function runYtSelfTest() {
         } catch (e) {
             console.log("🧪 YT selftest | http search FAIL:", e.message);
         }
+        // Which yt-dlp player clients pass YouTube's bot check from THIS server IP?
+        if (yt) {
+            const clients = ["android", "tv", "ios", "android_vr", "tv_simply", "web_safari", "mweb", "web_embedded"];
+            for (const pc of clients) {
+                const r = await binaries.runCheck(
+                    yt.command,
+                    [...yt.args, "--simulate", "--no-warnings", "--no-playlist", "--extractor-args", `youtube:player_client=${pc}`, "--print", "%(title)s | %(format_id)s", "https://www.youtube.com/watch?v=y3RhoAQXJ8I"],
+                    30000
+                );
+                console.log(`🧪 YT selftest | client ${pc}:`, r.ok ? `OK ${r.out.trim().slice(0, 80)}` : `FAIL ${String(r.detail).replace(/\s+/g, " ").slice(-140)}`);
+            }
+        }
+        try {
+            const t0 = Date.now();
+            const s = await youtube.resolveStreams("y3RhoAQXJ8I");
+            console.log(`🧪 YT selftest | http resolve: OK via ${s.source} in ${Date.now() - t0}ms | audio=${!!s.audio} video=${!!s.video} vo=${!!s.videoOnly}`);
+        } catch (e) {
+            console.log("🧪 YT selftest | http resolve FAIL:", e.message);
+        }
     } catch (e) {
         console.log("🧪 YT selftest error:", e.message);
     }
@@ -442,6 +461,30 @@ function restoreSessionFromEnv() {
     }
 }
 
+// YouTube cookies for yt-dlp, supplied through the YT_COOKIES env var
+// (base64 of a Netscape cookies.txt export, or the raw text). Datacenter IPs
+// get "Sign in to confirm you're not a bot" from YouTube; a logged-in
+// account's cookies clear that check. Written once per start.
+function materializeCookiesFromEnv() {
+    const raw = (process.env.YT_COOKIES || "").trim();
+    if (!raw) return;
+    const dest = config.COOKIES_PATH || path.join(__dirname, "cookies.txt");
+    try {
+        let text = raw;
+        if (!raw.includes("# Netscape") && !raw.includes(".youtube.com")) {
+            text = Buffer.from(raw, "base64").toString("utf-8");
+        }
+        if (!text.includes("youtube.com")) {
+            console.log("⚠️ YT_COOKIES set but no youtube.com cookie lines found — ignored.");
+            return;
+        }
+        fs.writeFileSync(dest, text);
+        console.log("🍪 YT_COOKIES loaded ->", dest);
+    } catch (err) {
+        console.log("❌ Failed to load YT_COOKIES:", err.message);
+    }
+}
+
 // ============================================
 // Azaan reminder scheduler — checks every minute whether it's namaz time
 // for any subscribed chat (.azaan on <city>) and sends a one-time reminder
@@ -708,6 +751,7 @@ async function startBotInner() {
     latestQRAt = 0;
 
     restoreSessionFromEnv();
+    materializeCookiesFromEnv();
 
     const { state, saveCreds } = await useMultiFileAuthState(SESSION_FOLDER);
     // A socket starting now can never finish a pairing begun on an older one.
