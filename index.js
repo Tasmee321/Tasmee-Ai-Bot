@@ -87,7 +87,7 @@ const URGENT_CONTACT_REGEX =
 // Type-based command react (always ON)
 // Maps a command's canonical name -> emoji to react with.
 // Uses command.name (not the alias typed by the user), so
-// .gpt / .gemini / .ai all map to the same "ai" entry, etc.
+// .ai (and its alias .ask) map to the same "ai" entry.
 // Add more entries here any time you add a new command.
 // ============================================
 const TYPE_REACT_MAP = {
@@ -160,6 +160,7 @@ function rememberMessage(key, content) {
 // ============================================
 const pendingSongRequest = new Map(); // from -> timestamp
 const pendingTTSRequest = new Map(); // from -> timestamp
+const pendingDocRequest = new Map(); // from -> { kind: "pdf"|"slides", ts }
 const PENDING_INTENT_TTL = 2 * 60 * 1000; // 2 minutes
 
 function setPending(map, id) {
@@ -227,6 +228,35 @@ const MENU_CAPABILITY_REGEX =
 function isMenuRequest(text) {
     const t = String(text || "").trim();
     return MENU_WORD_REGEX.test(t) || MENU_CAPABILITY_REGEX.test(t);
+}
+
+// ============================================
+// Natural "pdf bana do" / "slides bhej do" / "ppt chahiye" intent.
+// Returns { kind, topic } or null. Topic may be "" when the user only said
+// "pdf bhejo" — caller then asks for the topic (pendingDocRequest).
+// ============================================
+const DOC_HOWTO_REGEX = /\b(kaise|kese|how\s+to|how\s+do|kya\s+hai|what\s+is|kia\s+hai|banta|banti|banate|banana\s+seekh)\b/i;
+const DOC_SLIDES_REGEX = /\b(slides?|slide|ppt|pptx|powerpoint|power\s*point|presentation)\b/i;
+const DOC_PDF_REGEX = /\b(pdf|makepdf|document|dastavez)\b/i;
+const DOC_WANT_REGEX = /\b(bana\s*do|banao|bana\s*kar|bana\s*ke|bana\s*de|bana|bhej\s*do|bhejo|bhej\s*de|bhej|send\s*do|send|chahiye|chahye|chaiye|likh\s*do|likho|likh|make|create|generate|de\s*do|dedo|kardo|kar\s*do)\b/i;
+const DOC_TOPIC_FILLER_REGEX =
+    /\b(mere\s*liye|mere\s*lie|mujhe|mujhay|muje|please|plz|pls|ek|aik|mera|meri|ek\s*aur|pdf|makepdf|document|dastavez|slides?|ppt|pptx|powerpoint|power\s*point|presentation|file|bana\s*do|banao|bana\s*kar|bana\s*ke|bana\s*de|bana|bhej\s*do|bhejo|bhej\s*de|bhej|send\s*do|send|chahiye|chahye|chaiye|likh\s*do|likho|likh|make|create|generate|de\s*do|dedo|kardo|kar\s*do|par|pe|per|ka|ki|ke|liye|ke\s*liye|on|about|topic)\b/gi;
+
+function detectDocIntent(text) {
+    const t = String(text || "").trim();
+    if (!t || t.startsWith(PREFIX)) return null;
+    if (DOC_HOWTO_REGEX.test(t)) return null; // "pdf kaise banate hain" is a question, not an order
+    const isSlides = DOC_SLIDES_REGEX.test(t);
+    const isPdf = DOC_PDF_REGEX.test(t);
+    if (!isSlides && !isPdf) return null;
+    if (!DOC_WANT_REGEX.test(t)) return null;
+    const kind = isSlides ? "slides" : "pdf";
+    const topic = t
+        .replace(DOC_TOPIC_FILLER_REGEX, " ")
+        .replace(/[.,!?;:]+/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+    return { kind, topic };
 }
 
 // ============================================
@@ -305,8 +335,21 @@ let latestQR = null;
 let isReconnecting = false;
 let reconnectAttempts = 0;
 let backupIntervalHandle = null;
+let reconnectTimer = null;
+let qrLogged = false;
 const RECONNECT_BASE_DELAY_MS = 3000; // 3s
 const RECONNECT_MAX_DELAY_MS = 60000; // cap at 60s
+
+// One pending reconnect timer at a time. Without this, a close event racing
+// with a slow startBot() could stack two timers and open two sockets on the
+// same session (WhatsApp "conflict" loop).
+function scheduleReconnect(delay) {
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+    reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        startBot().catch((err) => console.log("❌ Reconnect failed:", err?.message || err));
+    }, delay);
+}
 
 // ============================================
 // Load all commands from commands.js
@@ -479,6 +522,17 @@ function getQuotedText(msg) {
     );
 }
 
+// WhatsApp pairing codes need the full international number, digits only.
+// Accepts 03216452407, 923216452407, +92 321 6452407, 0092...
+function normalizePairNumber(raw) {
+    let digits = String(raw || "").replace(/\D/g, "");
+    if (!digits) return "";
+    if (digits.startsWith("00")) digits = digits.slice(2);
+    if (digits.startsWith("0")) digits = "92" + digits.slice(1);
+    else if (digits.length === 10 && digits.startsWith("3")) digits = "92" + digits;
+    return digits;
+}
+
 // ============================================
 // Shared AI reply helper — used for both normal text auto-chat and
 // transcribed voice-note replies, so they behave identically and both
@@ -573,6 +627,25 @@ async function startBot() {
         return;
     }
     isReconnecting = true;
+    if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+    }
+    try {
+        await startBotInner();
+    } catch (err) {
+        // Auth state read, fetchLatestBaileysVersion or makeWASocket can throw
+        // (disk hiccup, network down). Without this catch the flag stayed true
+        // forever and the bot never tried again.
+        console.log("❌ startBot() failed:", err?.stack || err?.message || err);
+        isReconnecting = false;
+        reconnectAttempts++;
+        const delay = Math.min(RECONNECT_BASE_DELAY_MS * 2 ** (reconnectAttempts - 1), RECONNECT_MAX_DELAY_MS);
+        scheduleReconnect(delay);
+    }
+}
+
+async function startBotInner() {
 
     // Retire the previous socket before creating a new one. A socket that is
     // still tearing down can emit a late "close" after the next one is up, and
@@ -614,7 +687,7 @@ async function startBot() {
             const phoneNumber = await question(
                 "Apna WhatsApp number likhein (country code ke sath, e.g. 923001234567): "
             );
-            const code = await sock.requestPairingCode(phoneNumber.trim());
+            const code = await sock.requestPairingCode(normalizePairNumber(phoneNumber));
             console.log(`\nYeh raha aapka Pairing Code: ${code}\n`);
             console.log("WhatsApp > Linked Devices > Link with phone number > yeh code enter karein.\n");
         } else {
@@ -640,12 +713,19 @@ async function startBot() {
 
         if (qr) {
             latestQR = qr;
+            if (!qrLogged) {
+                qrLogged = true;
+                console.log("📱 QR mil gaya — /qr (scan) ya /pair?number=923... kholo");
+            }
         }
 
         if (connection === "close") {
             isReconnecting = false; // this attempt is over, next startBot() call may proceed
             const statusCode = new Boom(lastDisconnect?.error)?.output?.statusCode;
             const loggedOut = statusCode === DisconnectReason.loggedOut;
+            console.log(
+                `🔌 Connection close | code=${statusCode || "?"} | reason=${lastDisconnect?.error?.message || "unknown"}`
+            );
 
             if (loggedOut) {
                 // Session is permanently invalid (unlinked from phone, banned,
@@ -660,17 +740,19 @@ async function startBot() {
                     console.log("⚠️ Session folder clear karne mein error:", err.message);
                 }
                 reconnectAttempts = 0;
-                setTimeout(startBot, RECONNECT_BASE_DELAY_MS);
+                qrLogged = false;
+                scheduleReconnect(RECONNECT_BASE_DELAY_MS);
                 return;
             }
 
             reconnectAttempts++;
             const delay = Math.min(RECONNECT_BASE_DELAY_MS * 2 ** (reconnectAttempts - 1), RECONNECT_MAX_DELAY_MS);
             console.log(`Connection band ho gayi. ${Math.round(delay / 1000)}s mein reconnect karunga (attempt ${reconnectAttempts})...`);
-            setTimeout(startBot, delay);
+            scheduleReconnect(delay);
         } else if (connection === "open") {
             console.log("✅ Bot successfully connect ho gaya WhatsApp se!");
             latestQR = null;
+            qrLogged = false;
             reconnectAttempts = 0; // connection is healthy again, reset backoff
             if (config.ALWAYS_ONLINE === "true" || config.ALWAYS_ONLINE === true) {
                 setInterval(() => {
@@ -945,6 +1027,47 @@ async function startBot() {
             return;
         }
 
+        // Screenshots / photos: read the image (OCR + short description) and
+        // reply, private chats only. A caption starting with the command
+        // prefix is left for the normal command router below.
+        const imageMessage = msg.message.imageMessage;
+        if (
+            imageMessage &&
+            !isGroup &&
+            !msg.key.fromMe &&
+            !text.trim().startsWith(PREFIX) &&
+            (config.CHATBOT === "on" || config.CHATBOT === "true" || config.CHATBOT === true)
+        ) {
+            try {
+                await sock.sendPresenceUpdate("composing", from).catch(() => {});
+                const buffer = await downloadMediaMessage(msg, "buffer", {});
+                const base64 = buffer.toString("base64");
+                const mime = imageMessage.mimetype || "image/jpeg";
+                const caption = (imageMessage.caption || "").trim();
+                console.log(`🖼️ Image read | from=${from} | mime=${mime} | bytes=${buffer.length}`);
+                const prompt = [
+                    "You are Tasmee Advanced Smart AI Assistant reading an image sent on WhatsApp.",
+                    "1) If the image contains text (screenshot, document, notice, chat, Urdu/English/Punjabi), transcribe ALL visible text accurately first under 'Text:'.",
+                    "2) Then give a short description of what the image shows under 'Summary:'.",
+                    "Reply in the same language as the user's caption; if there is no caption, reply in Roman Urdu (mix English where natural).",
+                    caption ? `User's caption: "${caption}"` : "",
+                ].filter(Boolean).join("\n");
+                const data = await groq.groqVisionChat(base64, prompt, mime);
+                let answer = data?.choices?.[0]?.message?.content || "";
+                const commandsModule = require("./commands");
+                answer = commandsModule.sanitizeAiText(answer);
+                if (answer) {
+                    await sock.sendMessage(from, { text: answer }, { quoted: msg });
+                } else {
+                    await sock.sendMessage(from, { text: "📷 Image mili lekin us se koi text nahi parh saka." }, { quoted: msg });
+                }
+            } catch (err) {
+                console.log("Image read error:", err.message);
+                await sock.sendMessage(from, { text: `📷 Image read nahi ho saki: ${err.message}` }, { quoted: msg }).catch(() => {});
+            }
+            return;
+        }
+
         if (!text.startsWith(PREFIX)) {
             // Check if this is a reply picking a number from a YouTube search
             // results list (from .yt / .audio / .video / AI song requests).
@@ -1081,6 +1204,24 @@ async function startBot() {
                 // else: unrelated reply — pending cleared, fall through to normal handling
             }
 
+            // Follow-up to "kis topic par PDF/slides banaun?" — builds and
+            // sends the real document for the topic the user just typed.
+            if (!isGroup && !msg.key.fromMe && text.trim() && pendingDocRequest.has(from)) {
+                const entry = pendingDocRequest.get(from);
+                pendingDocRequest.delete(from);
+                const fresh = entry && Date.now() - entry.ts <= PENDING_INTENT_TTL;
+                if (fresh && !looksLikeUnrelatedReply(text, PREFIX)) {
+                    const commandsModule = require("./commands");
+                    if (entry.kind === "pdf") {
+                        await commandsModule.makePdfFromTopic(sock, { from, msg, config, topic: text.trim() });
+                    } else {
+                        await commandsModule.makeSlidesFromTopic(sock, { from, msg, config, topic: text.trim() });
+                    }
+                    return;
+                }
+                // else: unrelated reply — pending cleared, fall through
+            }
+
             // Natural "menu" / "help" / "kya kya kar sakte ho" -> send the
             // real .menu list instead of letting the AI summarize it.
             if (canConverse && !msg.key.fromMe && text.trim() && isMenuRequest(text)) {
@@ -1158,6 +1299,34 @@ async function startBot() {
                 return;
             }
 
+            // Natural "pdf bana do" / "slides bhej do" — actually builds and
+            // sends the PDF/PPTX instead of only talking about it.
+            const docIntent = detectDocIntent(text);
+            if (canConverse && !msg.key.fromMe && text.trim() && docIntent) {
+                const commandsModule = require("./commands");
+                const DOC_STOPWORDS = /^(tha|thi|the|hai|hain|ho|kar|ka|ki|ke|na|ne|ko|se|me|mein|mai|ab|to|bhi|aur|or|and|wala|wali|ek|aik|do|de|den|plz|please)$/i;
+                const topic = docIntent.topic;
+                if (topic && topic.length >= 2 && !DOC_STOPWORDS.test(topic)) {
+                    if (docIntent.kind === "pdf") {
+                        await commandsModule.makePdfFromTopic(sock, { from, msg, config, topic });
+                    } else {
+                        await commandsModule.makeSlidesFromTopic(sock, { from, msg, config, topic });
+                    }
+                } else {
+                    pendingDocRequest.set(from, { kind: docIntent.kind, ts: Date.now() });
+                    setTimeout(() => {
+                        const e = pendingDocRequest.get(from);
+                        if (e && Date.now() - e.ts >= PENDING_INTENT_TTL) pendingDocRequest.delete(from);
+                    }, PENDING_INTENT_TTL);
+                    await sock.sendMessage(from, {
+                        text: docIntent.kind === "pdf"
+                            ? "📄 Zaroor! Kis topic par PDF banaun? Topic likh dein."
+                            : "📊 Zaroor! Kis topic par slides banaun? Topic likh dein.",
+                    }, { quoted: msg });
+                }
+                return;
+            }
+
             // Natural "image bana do" / "picture chahiye" style request —
             // ask what kind of image, then actually generate it (handled by
             // the pendingImg check above).
@@ -1231,7 +1400,7 @@ async function startBot() {
         if (!command) return;
 
         // Type-based react — always ON. Reacts with an emoji that matches the
-        // command's type, using command.name so all aliases (.gpt/.gemini/.ai)
+        // command's type, using command.name so all aliases (.ai/.ask)
         // react the same way.
         if (!msg.key.fromMe) {
             const reactEmoji = TYPE_REACT_MAP[command.name] || DEFAULT_COMMAND_REACT;
@@ -1386,8 +1555,14 @@ http.createServer(async (req, res) => {
             return res.end("Already linked to WhatsApp. Visit /session to get your SESSION_ID.");
         }
         try {
-            const number = url.searchParams.get("number") || config.OWNER_NUMBER;
-            const code = await sockRef.requestPairingCode(number.trim());
+            const rawNumber = url.searchParams.get("number") || config.OWNER_NUMBER;
+            const number = normalizePairNumber(rawNumber);
+            if (!number) {
+                res.writeHead(400, { "Content-Type": "text/plain" });
+                return res.end("Number galat hai. Example: /pair?number=923216452407");
+            }
+            console.log(`🔗 Pairing code request | raw=${rawNumber} | normalized=${number}`);
+            const code = await sockRef.requestPairingCode(number);
             res.writeHead(200, { "Content-Type": "text/plain" });
             return res.end(
                 `Pairing code for ${number}: ${code}\n\n` +
@@ -1425,17 +1600,50 @@ http.createServer(async (req, res) => {
 });
 
 // Hostinger's Node supervisor stops the app after 300s with no HTTP request
-// ("lsnode: no request in 300 seconds, exit."). The hPanel cron pings every
-// 2 minutes from outside; this local ping is the second line of defence for
-// when the cron is paused or late.
-const KEEPALIVE_INTERVAL_MS = 2 * 60 * 1000;
-setInterval(() => {
-    const req = http.get({ host: "127.0.0.1", port: PORT, path: "/", timeout: 10000 }, (res) => res.resume());
-    req.on("timeout", () => req.destroy());
-    req.on("error", () => {});
-}, KEEPALIVE_INTERVAL_MS).unref();
+// hitting its proxy ("lsnode: no request in 300 seconds, exit."). A loopback
+// hit to 127.0.0.1 does NOT count — only requests through the public domain
+// do. So we hit our own public URL every 60s, plus loopback as a backup.
+// The hPanel cron (*/2) is the third line: it wakes the app if it was killed.
+const https = require("https");
+const KEEPALIVE_INTERVAL_MS = 60 * 1000;
+const KEEPALIVE_PUBLIC_URL = process.env.KEEPALIVE_URL || "https://bot.streamharbortv.com/";
+let keepaliveFailStreak = 0;
 
-startBot();
+function keepaliveDone(ok, tag, err) {
+    if (ok) {
+        if (keepaliveFailStreak) console.log(`🫀 Keepalive ok (${tag}) after ${keepaliveFailStreak} failure(s)`);
+        keepaliveFailStreak = 0;
+        return;
+    }
+    keepaliveFailStreak++;
+    if (keepaliveFailStreak === 1 || keepaliveFailStreak % 10 === 0) {
+        console.log(`💔 Keepalive fail (${tag}) x${keepaliveFailStreak}: ${err?.message || err}`);
+    }
+}
+
+function pingOnce() {
+    try {
+        const req = https.get(KEEPALIVE_PUBLIC_URL, { timeout: 15000 }, (res) => {
+            res.resume();
+            res.on("end", () => keepaliveDone(res.statusCode >= 200 && res.statusCode < 500, "public", `HTTP ${res.statusCode}`));
+        });
+        req.on("timeout", () => req.destroy(new Error("timeout")));
+        req.on("error", (e) => keepaliveDone(false, "public", e));
+    } catch (e) {
+        keepaliveDone(false, "public", e);
+    }
+    try {
+        const req = http.get({ host: "127.0.0.1", port: PORT, path: "/", timeout: 10000 }, (res) => res.resume());
+        req.on("timeout", () => req.destroy());
+        req.on("error", () => {});
+    } catch {}
+}
+
+setInterval(pingOnce, KEEPALIVE_INTERVAL_MS);
+setTimeout(pingOnce, 15000);
+
+console.log(`🚀 Tasmee-Ai-Bot starting | pid=${process.pid} | node=${process.version}`);
+startBot().catch((err) => console.log("❌ Initial startBot failed:", err?.message || err));
 
 // ============================================
 // Keep yt-dlp itself up to date automatically. YouTube changes its

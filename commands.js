@@ -431,10 +431,10 @@ function buildYtdlpArgs({ format, outTemplate, wantsVideo, target, useCookies, p
 
 async function runYtDlpOnce(args) {
     const { spawn } = require("child_process");
-    const ytDlpBin = await binaries.ensureYtDlp();
-    if (!ytDlpBin) throw new Error("yt-dlp available nahi — server par download block ho raha hai.");
+    const yt = await binaries.ensureYtDlp();
+    if (!yt) throw new Error("yt-dlp available nahi — server par download block ho raha hai.");
     return new Promise((resolve, reject) => {
-        const proc = spawn(ytDlpBin, args, { env: process.env });
+        const proc = spawn(yt.command, [...yt.args, ...args], { env: process.env });
         let stderr = "";
         proc.stderr.on("data", (d) => (stderr += d.toString()));
         proc.on("error", (err) => reject(new Error(`yt-dlp error: ${err.message}`)));
@@ -527,8 +527,8 @@ function formatDuration(sec) {
 
 async function searchYoutubeTop5(query) {
     const { spawn } = require("child_process");
-    const ytDlpBin = await binaries.ensureYtDlp();
-    if (!ytDlpBin) throw new Error("yt-dlp available nahi — server par download block ho raha hai.");
+    const yt = await binaries.ensureYtDlp();
+    if (!yt) throw new Error("yt-dlp available nahi — server par download block ho raha hai.");
     return new Promise((resolve, reject) => {
         const args = [
             `ytsearch5:${query}`,
@@ -537,13 +537,14 @@ async function searchYoutubeTop5(query) {
             "--no-warnings",
             "--skip-download",
         ];
-        const proc = spawn(ytDlpBin, args, { env: process.env });
+        const proc = spawn(yt.command, [...yt.args, ...args], { env: process.env });
         let out = "";
         let err = "";
         proc.stdout.on("data", (d) => (out += d.toString()));
         proc.stderr.on("data", (d) => (err += d.toString()));
         proc.on("error", (e) => reject(new Error(`yt-dlp not found: ${e.message}`)));
         proc.on("close", (code) => {
+            if (code !== 0 && !out.trim()) console.log("yt-dlp search failed:", code, err.slice(-300));
             if (!out.trim()) return reject(new Error(err.slice(-400) || `yt-dlp exited with code ${code}`));
             const results = out
                 .trim()
@@ -1087,12 +1088,16 @@ async function runAiTool(sock, { from, msg, config }, toolName, toolArgs) {
                 return `"${cmdName}" command chala diya.`;
             }
             case "make_pdf": {
-                await makePdfFromTopic(sock, { from, msg, config, topic: (toolArgs.topic || toolArgs.query || "").trim() });
-                return "PDF bana kar bhej diya.";
+                const r = await makePdfFromTopic(sock, { from, msg, config, topic: (toolArgs.topic || toolArgs.query || "").trim() });
+                return r.ok
+                    ? `PDF ban kar bhej diya (${r.fileName}, ${r.bytes} bytes, message id ${r.id || "?"}).`
+                    : `PDF NAHI ban saki — error: ${r.error}. User ko batao ke PDF nahi bana, bana hua claim mat karo.`;
             }
             case "make_slides": {
-                await makeSlidesFromTopic(sock, { from, msg, config, topic: (toolArgs.topic || toolArgs.query || "").trim() });
-                return "Slides (.pptx) bana kar bhej diye.";
+                const r = await makeSlidesFromTopic(sock, { from, msg, config, topic: (toolArgs.topic || toolArgs.query || "").trim() });
+                return r.ok
+                    ? `Slides (.pptx) ban kar bhej diye (${r.fileName}, ${r.bytes} bytes, message id ${r.id || "?"}).`
+                    : `Slides NAHI ban sakin — error: ${r.error}. User ko batao ke slides nahi bane, claim mat karo.`;
             }
             default:
                 return "Yeh tool mojood nahi.";
@@ -1247,10 +1252,10 @@ async function genericVideoDownload(sock, { from, msg, url, label, emoji }) {
     if (hasCookiesFile()) args.push("--cookies", config.COOKIES_PATH || path.join(__dirname, "cookies.txt"));
     args.push(url);
 
-    const ytDlpBin = await binaries.ensureYtDlp();
-    if (!ytDlpBin) throw new Error("yt-dlp available nahi — server par download block ho raha hai.");
+    const yt = await binaries.ensureYtDlp();
+    if (!yt) throw new Error("yt-dlp available nahi — server par download block ho raha hai.");
     await new Promise((resolve, reject) => {
-        const proc = spawn(ytDlpBin, args, { env: process.env });
+        const proc = spawn(yt.command, [...yt.args, ...args], { env: process.env });
         let stderr = "";
         proc.stderr.on("data", (d) => (stderr += d.toString()));
         proc.on("error", (err) => reject(new Error(`yt-dlp not found or failed to start: ${err.message}`)));
@@ -1342,11 +1347,11 @@ function safeFileStem(topic) {
 async function makePdfFromTopic(sock, { from, msg, config, topic }) {
     if (!topic) {
         await sock.sendMessage(from, { text: "❓ Kis topic ka PDF banana hai? Example: *.makepdf Pakistan ki history*" }, { quoted: msg });
-        return;
+        return { ok: false, error: "topic missing" };
     }
     if (groq.getKeys().length === 0) {
         await sock.sendMessage(from, { text: "⚠️ API key set nahi hai." }, { quoted: msg });
-        return;
+        return { ok: false, error: "API key set nahi hai" };
     }
     await sock.sendMessage(from, { text: "📄 PDF bana raha hoon, thoda wait karein..." }, { quoted: msg });
     try {
@@ -1355,8 +1360,19 @@ async function makePdfFromTopic(sock, { from, msg, config, topic }) {
             "Write in Roman Urdu (Latin script) or English - NEVER use Urdu/Arabic/Hindi script, because the PDF font only supports Latin letters. " +
             "Format strictly as plain text lines: first line '# Title', section headings on their own line starting with '## ', bullet points starting with '- ', and short paragraphs. " +
             "No markdown bold, no tables, no links. Length: 700-1200 words, detailed and accurate.";
-        const raw = await aiGenerateText(systemPrompt, "Topic: " + topic);
+        let raw = await aiGenerateText(systemPrompt, "Topic: " + topic);
         if (!raw) throw new Error("AI se content nahi mila.");
+        // PDFKit's built-in fonts are Latin-only. If the model slipped into
+        // Urdu/Arabic script, the PDF would render blank boxes — convert once.
+        if (/[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]/.test(raw)) {
+            console.log("📄 PDF content had Urdu/Arabic script — converting to Roman Urdu");
+            const fixed = await aiGenerateText(
+                "Rewrite the following document in Roman Urdu (Latin script only, no Urdu/Arabic letters). Keep the exact same structure: first line '# Title', '## ' headings, '- ' bullets, short paragraphs. Return only the document.",
+                raw
+            );
+            if (fixed && !/[\u0600-\u06FF]/.test(fixed)) raw = fixed;
+            else raw = raw.replace(/[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]+/g, "");
+        }
         const titleMatch = raw.match(/^#\s*(.+)$/m);
         const title = (titleMatch ? titleMatch[1] : topic).replace(/[*_#]/g, "").trim().slice(0, 90);
         const body = raw.replace(/^#\s*.+$/m, "").trim();
@@ -1365,14 +1381,19 @@ async function makePdfFromTopic(sock, { from, msg, config, topic }) {
             subtitle: "Tasmee Advanced Smart AI Assistant · " + getPakistanDateTimeString(),
             body,
         });
-        await sock.sendMessage(from, {
+        const fileName = safeFileStem(title) + ".pdf";
+        const sent = await sock.sendMessage(from, {
             document: buffer,
             mimetype: "application/pdf",
-            fileName: safeFileStem(title) + ".pdf",
+            fileName,
             caption: "📄 *" + title + "*",
         }, { quoted: msg });
+        console.log(`📄 PDF sent | file=${fileName} | bytes=${buffer.length} | id=${sent?.key?.id || "?"}`);
+        return { ok: true, fileName, bytes: buffer.length, id: sent?.key?.id };
     } catch (err) {
+        console.log("❌ PDF banane mein error:", err.message);
         await sock.sendMessage(from, { text: "❌ PDF nahi ban saki: " + err.message }, { quoted: msg });
+        return { ok: false, error: err.message };
     }
 }
 
@@ -1380,11 +1401,11 @@ async function makePdfFromTopic(sock, { from, msg, config, topic }) {
 async function makeSlidesFromTopic(sock, { from, msg, config, topic }) {
     if (!topic) {
         await sock.sendMessage(from, { text: "❓ Kis topic ki slides banani hain? Example: *.slides Artificial Intelligence*" }, { quoted: msg });
-        return;
+        return { ok: false, error: "topic missing" };
     }
     if (groq.getKeys().length === 0) {
         await sock.sendMessage(from, { text: "⚠️ API key set nahi hai." }, { quoted: msg });
-        return;
+        return { ok: false, error: "API key set nahi hai" };
     }
     await sock.sendMessage(from, { text: "📊 Slides bana raha hoon, thoda wait karein..." }, { quoted: msg });
     try {
@@ -1405,14 +1426,19 @@ async function makeSlidesFromTopic(sock, { from, msg, config, topic }) {
             subtitle: String(data.subtitle || "Tasmee Advanced Smart AI Assistant").slice(0, 120),
             slides: data.slides.slice(0, 14),
         });
-        await sock.sendMessage(from, {
+        const fileName = safeFileStem(title) + ".pptx";
+        const sent = await sock.sendMessage(from, {
             document: buffer,
             mimetype: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-            fileName: safeFileStem(title) + ".pptx",
+            fileName,
             caption: "📊 *" + title + "* — " + data.slides.length + " slides",
         }, { quoted: msg });
+        console.log(`📊 Slides sent | file=${fileName} | bytes=${buffer.length} | id=${sent?.key?.id || "?"}`);
+        return { ok: true, fileName, bytes: buffer.length, id: sent?.key?.id };
     } catch (err) {
+        console.log("❌ Slides banane mein error:", err.message);
         await sock.sendMessage(from, { text: "❌ Slides nahi ban sakin: " + err.message }, { quoted: msg });
+        return { ok: false, error: err.message };
     }
 }
 
@@ -3550,3 +3576,5 @@ module.exports.AI_TOOLS = AI_TOOLS;
 module.exports.runAiTool = runAiTool;
 module.exports.MENU_CATEGORIES = MENU_CATEGORIES;
 module.exports.sanitizeAiText = sanitizeAiText;
+module.exports.makePdfFromTopic = makePdfFromTopic;
+module.exports.makeSlidesFromTopic = makeSlidesFromTopic;

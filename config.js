@@ -80,10 +80,6 @@ module.exports = {
         process.env.BAILEYS ||
         "@whiskeysockets/baileys",
 
-    GEMINI_API_KEY:
-        process.env.GEMINI_API_KEY ||
-        "",
-
     // AI assistant's personality, tone, and boundaries — edit this text to
     // change how the AI behaves in .ai command and private-chat auto-replies.
     AI_PERSONA:
