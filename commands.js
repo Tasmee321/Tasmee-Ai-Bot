@@ -13,6 +13,12 @@ const groq = require("./lib/groq");
 const { setConfig: persistConfig } = require("./lib/configdb");
 const islamicdb = require("./lib/islamicdb");
 const { ASMA_UL_HUSNA, DUAS } = require("./lib/islamicdata");
+const binaries = require("./lib/binaries");
+const { webSearch } = require("./lib/websearch");
+const docgen = require("./lib/docgen");
+
+// WhatsApp rejects media above ~16MB; leave headroom for container overhead.
+const MAX_WHATSAPP_MEDIA_BYTES = 15.5 * 1024 * 1024;
 
 // Every toggle/setting command below should use this instead of a plain
 // `config.X = Y` assignment — it updates the in-memory config the bot is
@@ -86,7 +92,7 @@ function hasCookiesFile() {
 }
 
 function getYtDlpPath() {
-    return config.YTDLP_PATH || (process.platform === "win32" ? "yt-dlp" : "/usr/local/bin/yt-dlp");
+    return binaries.getYtDlpPath();
 }
 
 // Guesses which Google Translate TTS voice to use from the text itself, so
@@ -97,12 +103,16 @@ function getYtDlpPath() {
 // Gurmukhi-script Punjabi falls back to Hindi (closest phonetic match) and
 // Shahmukhi/Roman Punjabi falls back to Urdu — both far closer than English.
 function detectTtsLanguage(text) {
-    if (/[\u0600-\u06FF]/.test(text)) return "ur"; // Arabic/Urdu/Shahmukhi script
-    if (/[\u0A00-\u0A7F]/.test(text)) return "hi"; // Gurmukhi script (Punjabi) — no Punjabi TTS voice available, Hindi is closest
+    if (/[\u0600-\u06FF]/.test(text)) return "ur"; // Urdu / Shahmukhi Punjabi script
+    if (/[\u0A00-\u0A7F]/.test(text)) return "pa"; // Gurmukhi script -> Punjabi voice
     if (/[\u0900-\u097F]/.test(text)) return "hi"; // Devanagari (Hindi)
-    const romanUrduPunjabiMarkers =
-        /\b(hai|hy|hoon|hun|ho|kya|chahiye|chaiye|kar|karo|kardo|bhejo|dedo|mujhe|muje|nahi|nai|acha|accha|theek|thik|zaroor|wala|wali|mein|main|ka|ki|ke|se|aap|tum|kaisay|kaisa|kese|kesa|sat\s*sri\s*akal|ki\s*haal|tuhada|tuhanu|assi|ohna|kithe|verre)\b/i;
-    if (romanUrduPunjabiMarkers.test(text)) return "ur";
+    // Roman Punjabi markers (Pakistani Punjabi words) -> Punjabi voice.
+    const romanPunjabiMarkers =
+        /\b(sat\s*sri\s*akal|ki\s*haal|tuhada|tuhanu|tusi|assi|ohna|kithe|verre|kiven|kiddan|daso|changa|vadiya|bhaji|paaji|puttar|sanuo)\b/i;
+    if (romanPunjabiMarkers.test(text)) return "pa";
+    const romanUrduMarkers =
+        /\b(hai|hy|hoon|hun|ho|kya|chahiye|chaiye|kar|karo|kardo|bhejo|dedo|mujhe|muje|nahi|nai|acha|accha|theek|thik|zaroor|wala|wali|mein|main|ka|ki|ke|se|aap|tum|kaisay|kaisa|kese|kesa)\b/i;
+    if (romanUrduMarkers.test(text)) return "ur";
     return "en";
 }
 
@@ -138,26 +148,42 @@ async function synthesizeSpeech(text, langOverride) {
     const listPath = path.join(tmpDir, `${jobId}_list.txt`);
     fs.writeFileSync(listPath, chunkPaths.map((p) => `file '${p}'`).join("\n"));
 
-    await new Promise((resolve, reject) => {
-        const proc = spawn(config.FFMPEG_PATH || "ffmpeg", ["-y", "-f", "concat", "-safe", "0", "-i", listPath, "-c", "copy", mergedPath]);
-        let stderr = "";
-        proc.stderr.on("data", (d) => (stderr += d.toString()));
-        proc.on("error", (err) => reject(new Error(`ffmpeg failed: ${err.message}`)));
-        proc.on("close", (code) => (code === 0 ? resolve() : reject(new Error(stderr.slice(-300)))));
-    });
+    // ffmpeg merges the chunks and encodes opus for a real PTT bubble. If the
+    // ffmpeg binary is missing on the host, fall back to concatenated mp3
+    // (audio/mpeg) so voice replies still go out instead of failing.
+    try {
+        await new Promise((resolve, reject) => {
+            const proc = spawn(binaries.getFfmpegPath(), ["-y", "-f", "concat", "-safe", "0", "-i", listPath, "-c", "copy", mergedPath]);
+            let stderr = "";
+            proc.stderr.on("data", (d) => (stderr += d.toString()));
+            proc.on("error", (err) => reject(new Error(`ffmpeg failed: ${err.message}`)));
+            proc.on("close", (code) => (code === 0 ? resolve() : reject(new Error(stderr.slice(-300)))));
+        });
 
-    const outPath = path.join(tmpDir, `${jobId}.ogg`);
-    await new Promise((resolve, reject) => {
-        const proc = spawn(config.FFMPEG_PATH || "ffmpeg", ["-y", "-i", mergedPath, "-c:a", "libopus", "-ar", "48000", "-ac", "1", outPath]);
-        let stderr = "";
-        proc.stderr.on("data", (d) => (stderr += d.toString()));
-        proc.on("error", (err) => reject(new Error(`ffmpeg failed: ${err.message}`)));
-        proc.on("close", (code) => (code === 0 ? resolve() : reject(new Error(stderr.slice(-300)))));
-    });
+        const outPath = path.join(tmpDir, `${jobId}.ogg`);
+        await new Promise((resolve, reject) => {
+            const proc = spawn(binaries.getFfmpegPath(), ["-y", "-i", mergedPath, "-c:a", "libopus", "-ar", "48000", "-ac", "1", outPath]);
+            let stderr = "";
+            proc.stderr.on("data", (d) => (stderr += d.toString()));
+            proc.on("error", (err) => reject(new Error(`ffmpeg failed: ${err.message}`)));
+            proc.on("close", (code) => (code === 0 ? resolve() : reject(new Error(stderr.slice(-300)))));
+        });
 
-    const oggBuffer = fs.readFileSync(outPath);
-    [...chunkPaths, mergedPath, listPath, outPath].forEach((p) => fs.unlink(p, () => {}));
-    return oggBuffer;
+        const oggBuffer = fs.readFileSync(outPath);
+        [...chunkPaths, mergedPath, listPath, outPath].forEach((p) => fs.unlink(p, () => {}));
+        oggBuffer.mimetype = "audio/ogg; codecs=opus";
+        oggBuffer.ptt = true;
+        return oggBuffer;
+    } catch (ffmpegErr) {
+        console.log("TTS ffmpeg step failed, sending mp3 instead:", ffmpegErr.message);
+        const mp3 = chunkPaths.length === 1
+            ? fs.readFileSync(chunkPaths[0])
+            : Buffer.concat(chunkPaths.map((p) => fs.readFileSync(p)));
+        [...chunkPaths, mergedPath, listPath].forEach((p) => fs.unlink(p, () => {}));
+        mp3.mimetype = "audio/mpeg";
+        mp3.ptt = false;
+        return mp3;
+    }
 }
 
 // Shared with index.js: hand out the owner's personal number when someone
@@ -186,38 +212,7 @@ function getPakistanDateTimeString() {
     }
 }
 
-// Lightweight, no-API-key web search via DuckDuckGo's HTML results page.
-// Returns up to `maxResults` { title, snippet, url } objects, or [] on failure.
-async function webSearch(query, maxResults = 4) {
-    try {
-        const res = await fetch(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`, {
-            headers: {
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
-            },
-        });
-        const html = await res.text();
-        const stripTags = (s) =>
-            s.replace(/<[^>]+>/g, "")
-                .replace(/&#x27;/g, "'")
-                .replace(/&amp;/g, "&")
-                .replace(/&quot;/g, '"')
-                .trim();
-
-        const blockRegex = /<a rel="nofollow" class="result__a" href="([^"]+)">([\s\S]*?)<\/a>[\s\S]*?class="result__snippet"[^>]*>([\s\S]*?)<\/a>/g;
-        const results = [];
-        let match;
-        while ((match = blockRegex.exec(html)) && results.length < maxResults) {
-            let url = match[1];
-            const uddgMatch = url.match(/uddg=([^&]+)/);
-            if (uddgMatch) url = decodeURIComponent(uddgMatch[1]);
-            results.push({ title: stripTags(match[2]), snippet: stripTags(match[3]), url });
-        }
-        return results;
-    } catch (err) {
-        console.log("Web search error:", err.message);
-        return [];
-    }
-}
+// webSearch now lives in lib/websearch.js (SearXNG JSON -> Google News RSS -> Bing HTML -> Wikipedia).
 
 // Questions that likely need live/current info — triggers an automatic
 // web-search context injection for the AI, in addition to the always-on
@@ -227,7 +222,7 @@ async function webSearch(query, maxResults = 4) {
 // just because it contains common words like "abhi", "kal", "update",
 // "kaun hai" etc., which show up constantly in normal conversation.
 const REALTIME_INFO_REGEX =
-    /\b(breaking\s*news|latest\s*news|top\s*headlines|aaj\s*ki\s*khabr|(today'?s|aaj\s*ka|abhi\s*ka|current)\s*(price|rate|weather|mausam|score)|petrol\s*(price|rate)|gold\s*rate|dollar\s*rate|exchange\s*rate|cricket\s*score|match\s*score|live\s*score|stock\s*price)\b/i;
+    /\b(breaking\s*news|latest\s*news|top\s*headlines|news|headlines?|khabr(?:en|ein)?|khabar|trending|who\s*won|kaun\s*jeeta|kon\s*jeeta|match\s*(result|score|ka\s*result)|(today'?s?|aaj\s*ka|aaj\s*ki|abhi\s*ka|current|latest|live)\s*(price|rate|weather|mausam|score|news|update)|weather|mausam|temperature|barsaat|gold\s*(rate|price|ka\s*bhav)|silver\s*(rate|price)|petrol\s*(price|rate)|diesel\s*(price|rate)|dollar\s*(rate|price)|exchange\s*rate|stock\s*price|crypto|bitcoin\s*(price|rate)|(price|rate)\s*(today|aaj)|kitne\s*(ka|ki|ke)\s*(hai|hain|chal\s*raha)|google\s*(karo|se|par)|search\s*(karo|kar)|dhundo|dhoondo)\b/i;
 
 // Builds the final system prompt: base persona + today's date, and (when the
 // question looks time-sensitive) a block of live web search results for the
@@ -434,10 +429,12 @@ function buildYtdlpArgs({ format, outTemplate, wantsVideo, target, useCookies, p
     return args;
 }
 
-function runYtDlpOnce(args) {
+async function runYtDlpOnce(args) {
     const { spawn } = require("child_process");
+    const ytDlpBin = await binaries.ensureYtDlp();
+    if (!ytDlpBin) throw new Error("yt-dlp available nahi — server par download block ho raha hai.");
     return new Promise((resolve, reject) => {
-        const proc = spawn(getYtDlpPath(), args, { env: process.env });
+        const proc = spawn(ytDlpBin, args, { env: process.env });
         let stderr = "";
         proc.stderr.on("data", (d) => (stderr += d.toString()));
         proc.on("error", (err) => reject(new Error(`yt-dlp error: ${err.message}`)));
@@ -530,6 +527,8 @@ function formatDuration(sec) {
 
 async function searchYoutubeTop5(query) {
     const { spawn } = require("child_process");
+    const ytDlpBin = await binaries.ensureYtDlp();
+    if (!ytDlpBin) throw new Error("yt-dlp available nahi — server par download block ho raha hai.");
     return new Promise((resolve, reject) => {
         const args = [
             `ytsearch5:${query}`,
@@ -538,7 +537,7 @@ async function searchYoutubeTop5(query) {
             "--no-warnings",
             "--skip-download",
         ];
-        const proc = spawn(getYtDlpPath(), args, { env: process.env });
+        const proc = spawn(ytDlpBin, args, { env: process.env });
         let out = "";
         let err = "";
         proc.stdout.on("data", (d) => (out += d.toString()));
@@ -895,6 +894,30 @@ const AI_TOOLS = [
             },
         },
     },
+    {
+        type: "function",
+        function: {
+            name: "make_pdf",
+            description: "Create a brand-new PDF document about any topic and send it as a WhatsApp document file.",
+            parameters: {
+                type: "object",
+                properties: { topic: { type: "string", description: "What the PDF should be about" } },
+                required: ["topic"],
+            },
+        },
+    },
+    {
+        type: "function",
+        function: {
+            name: "make_slides",
+            description: "Create a PowerPoint presentation (.pptx slides) about any topic and send it as a WhatsApp document file.",
+            parameters: {
+                type: "object",
+                properties: { topic: { type: "string", description: "What the slides should be about" } },
+                required: ["topic"],
+            },
+        },
+    },
 ];
 
 // Commands that must NEVER be reachable through free-form AI tool-calling,
@@ -949,8 +972,8 @@ async function runAiTool(sock, { from, msg, config }, toolName, toolArgs) {
                 return "Image dhoondh kar bhej di.";
             }
             case "text_to_voice": {
-                const oggBuffer = await synthesizeSpeech(toolArgs.text || "");
-                await sock.sendMessage(from, { audio: oggBuffer, mimetype: "audio/ogg; codecs=opus", ptt: true }, { quoted: msg });
+                const speech = await synthesizeSpeech(toolArgs.text || "");
+                await sock.sendMessage(from, { audio: speech, mimetype: speech.mimetype || "audio/ogg; codecs=opus", ptt: speech.ptt !== false }, { quoted: msg });
                 return "Voice note bhej diya.";
             }
             case "stylish_text_image": {
@@ -1063,6 +1086,14 @@ async function runAiTool(sock, { from, msg, config }, toolName, toolArgs) {
                 });
                 return `"${cmdName}" command chala diya.`;
             }
+            case "make_pdf": {
+                await makePdfFromTopic(sock, { from, msg, config, topic: (toolArgs.topic || toolArgs.query || "").trim() });
+                return "PDF bana kar bhej diya.";
+            }
+            case "make_slides": {
+                await makeSlidesFromTopic(sock, { from, msg, config, topic: (toolArgs.topic || toolArgs.query || "").trim() });
+                return "Slides (.pptx) bana kar bhej diye.";
+            }
             default:
                 return "Yeh tool mojood nahi.";
         }
@@ -1082,6 +1113,7 @@ const KNOWN_TOOL_NAMES = [
     "get_prayer_times", "get_qibla_direction", "get_hijri_date", "get_quran_ayat",
     "get_hadith", "get_dua", "tasbeeh_counter", "get_asmaulhusna", "get_sehri_iftar",
     "set_azaan_reminder", "search_pdf_book", "solve_homework", "run_bot_command",
+    "make_pdf", "make_slides",
 ];
 
 // Some models occasionally print a fake/malformed function-call as plain
@@ -1215,8 +1247,10 @@ async function genericVideoDownload(sock, { from, msg, url, label, emoji }) {
     if (hasCookiesFile()) args.push("--cookies", config.COOKIES_PATH || path.join(__dirname, "cookies.txt"));
     args.push(url);
 
+    const ytDlpBin = await binaries.ensureYtDlp();
+    if (!ytDlpBin) throw new Error("yt-dlp available nahi — server par download block ho raha hai.");
     await new Promise((resolve, reject) => {
-        const proc = spawn(getYtDlpPath(), args, { env: process.env });
+        const proc = spawn(ytDlpBin, args, { env: process.env });
         let stderr = "";
         proc.stderr.on("data", (d) => (stderr += d.toString()));
         proc.on("error", (err) => reject(new Error(`yt-dlp not found or failed to start: ${err.message}`)));
@@ -1229,6 +1263,11 @@ async function genericVideoDownload(sock, { from, msg, url, label, emoji }) {
     const matchFile = fs.readdirSync(tmpDir).find((f) => f.startsWith(jobId));
     if (!matchFile) throw new Error("Download finished but file was not found.");
     const filePath = path.join(tmpDir, matchFile);
+    const size = fs.statSync(filePath).size;
+    if (size > MAX_WHATSAPP_MEDIA_BYTES) {
+        fs.unlink(filePath, () => {});
+        throw new Error(`Video bohat badi hai (${(size / (1024 * 1024)).toFixed(1)}MB) — WhatsApp limit 16MB hai.`);
+    }
     const buffer = fs.readFileSync(filePath);
     await sock.sendMessage(from, { video: buffer, caption: `${emoji} ${label}`, mimetype: "video/mp4" }, { quoted: msg });
     fs.unlink(filePath, () => {});
@@ -1265,25 +1304,121 @@ async function translateFallback(text, targetLang) {
     return data?.responseData?.translatedText || null;
 }
 
-const MENU_CATEGORIES = {
-    "🤖 AI & SMART": ["ai", "search", "translate", "shayari", "joke", "quote"],
-    "📥 DOWNLOAD": ["yt", "audio", "video", "tiktok", "pinterest", "instagram", "facebook", "twitter", "statusdl", "pdfsearch"],
-    "🎨 MEDIA": ["sticker", "toimg", "tts", "text", "image", "analyze", "imgurl"],
-    "🕌 ISLAMIC": ["prayertimes", "qibla", "hijri", "quran", "hadith", "dua", "tasbeeh", "asmaulhusna", "sehriiftar", "azaan"],
-    "📚 EDUCATION": ["pdf", "pdfsummary", "homework", "ocr"],
-    "🌦️ LIVE INFO": ["weather", "news", "cricket", "petrol", "gold", "currency", "define"],
-    "🎉 FUN": ["truthordare", "compatibility", "riddle", "poll"],
-    "🛠️ UTILITY": ["qr", "calc", "remind", "clearchat"],
-    "👥 GROUP TOOLS": ["tagall", "kick", "antilink", "antidelete", "antiviewonce", "antibadword"],
-    "👑 OWNER": ["ban", "unban", "banlist", "block", "unblock", "sudo", "delsudo", "listsudo", "mode", "autoread", "broadcast", "restart"],
-    "⚙️ SETTINGS": [
-        "welcome", "goodbye", "setwelcome", "setgoodbye",
-        "editpath", "recording", "autotyping", "online", "autoreact", "anticall",
-        "anticallmsg", "adminaction", "statuslike", "prefix", "botname", "ownername",
-        "ownernumber", "description", "stickername", "settings",
-    ],
-    "🏠 MAIN": ["ping", "help", "alive", "owner", "repo", "developer"],
-};
+// ============================================
+// Document generators (PDF + PowerPoint slides)
+// ============================================
+async function aiGenerateText(systemPrompt, userPrompt) {
+    const data = await groq.groqChatWithFallback({
+        model: config.DEEPSEEK_MODEL || "deepseek-v4.1-flash",
+        messages: [
+            { role: "system", content: systemPrompt },
+            { role: "user", content: userPrompt },
+        ],
+    });
+    return (data?.choices?.[0]?.message?.content || "").trim();
+}
+
+function extractJsonObject(text) {
+    if (!text) return null;
+    let t = text.replace(/```json/gi, "```").trim();
+    const fence = t.match(/```([\s\S]*?)```/);
+    if (fence) t = fence[1].trim();
+    const first = t.indexOf("{");
+    const last = t.lastIndexOf("}");
+    if (first === -1 || last <= first) return null;
+    try {
+        return JSON.parse(t.slice(first, last + 1));
+    } catch {
+        return null;
+    }
+}
+
+function safeFileStem(topic) {
+    const stem = String(topic || "document").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40);
+    return stem || "document";
+}
+
+// .makepdf / .pdf <topic> / AI make_pdf tool
+async function makePdfFromTopic(sock, { from, msg, config, topic }) {
+    if (!topic) {
+        await sock.sendMessage(from, { text: "❓ Kis topic ka PDF banana hai? Example: *.makepdf Pakistan ki history*" }, { quoted: msg });
+        return;
+    }
+    if (groq.getKeys().length === 0) {
+        await sock.sendMessage(from, { text: "⚠️ API key set nahi hai." }, { quoted: msg });
+        return;
+    }
+    await sock.sendMessage(from, { text: "📄 PDF bana raha hoon, thoda wait karein..." }, { quoted: msg });
+    try {
+        const systemPrompt =
+            "You are a professional document writer. Write a complete, well-structured document about the user's topic. " +
+            "Write in Roman Urdu (Latin script) or English - NEVER use Urdu/Arabic/Hindi script, because the PDF font only supports Latin letters. " +
+            "Format strictly as plain text lines: first line '# Title', section headings on their own line starting with '## ', bullet points starting with '- ', and short paragraphs. " +
+            "No markdown bold, no tables, no links. Length: 700-1200 words, detailed and accurate.";
+        const raw = await aiGenerateText(systemPrompt, "Topic: " + topic);
+        if (!raw) throw new Error("AI se content nahi mila.");
+        const titleMatch = raw.match(/^#\s*(.+)$/m);
+        const title = (titleMatch ? titleMatch[1] : topic).replace(/[*_#]/g, "").trim().slice(0, 90);
+        const body = raw.replace(/^#\s*.+$/m, "").trim();
+        const buffer = await docgen.buildPdfBuffer({
+            title,
+            subtitle: "Tasmee Advanced Smart AI Assistant · " + getPakistanDateTimeString(),
+            body,
+        });
+        await sock.sendMessage(from, {
+            document: buffer,
+            mimetype: "application/pdf",
+            fileName: safeFileStem(title) + ".pdf",
+            caption: "📄 *" + title + "*",
+        }, { quoted: msg });
+    } catch (err) {
+        await sock.sendMessage(from, { text: "❌ PDF nahi ban saki: " + err.message }, { quoted: msg });
+    }
+}
+
+// .slides <topic> / AI make_slides tool
+async function makeSlidesFromTopic(sock, { from, msg, config, topic }) {
+    if (!topic) {
+        await sock.sendMessage(from, { text: "❓ Kis topic ki slides banani hain? Example: *.slides Artificial Intelligence*" }, { quoted: msg });
+        return;
+    }
+    if (groq.getKeys().length === 0) {
+        await sock.sendMessage(from, { text: "⚠️ API key set nahi hai." }, { quoted: msg });
+        return;
+    }
+    await sock.sendMessage(from, { text: "📊 Slides bana raha hoon, thoda wait karein..." }, { quoted: msg });
+    try {
+        const systemPrompt =
+            "You are a presentation designer. Return ONLY valid JSON (no markdown, no commentary) with this exact shape: " +
+            '{"title":"Deck title","subtitle":"one line subtitle","slides":[{"title":"Slide title","bullets":["point 1","point 2","point 3"]}]}. ' +
+            "Create 7 to 10 slides, each with 3 to 5 short bullets (max 12 words each). " +
+            "Write in Roman Urdu (Latin script) or English - NEVER use Urdu/Arabic/Hindi script. " +
+            "Make the content accurate, structured and presentation-ready.";
+        const raw = await aiGenerateText(systemPrompt, "Presentation topic: " + topic);
+        const data = extractJsonObject(raw);
+        if (!data || !Array.isArray(data.slides) || data.slides.length === 0) {
+            throw new Error("Slides ka data sahi format mein nahi mila, dobara try karein.");
+        }
+        const title = String(data.title || topic).slice(0, 90);
+        const buffer = await docgen.buildSlidesBuffer({
+            title,
+            subtitle: String(data.subtitle || "Tasmee Advanced Smart AI Assistant").slice(0, 120),
+            slides: data.slides.slice(0, 14),
+        });
+        await sock.sendMessage(from, {
+            document: buffer,
+            mimetype: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            fileName: safeFileStem(title) + ".pptx",
+            caption: "📊 *" + title + "* — " + data.slides.length + " slides",
+        }, { quoted: msg });
+    } catch (err) {
+        await sock.sendMessage(from, { text: "❌ Slides nahi ban sakin: " + err.message }, { quoted: msg });
+    }
+}
+
+// Single AI-only menu: every command lives under one Tasmee AI category
+// (filled right after allCommands is declared, at the bottom of this block).
+const MENU_CATEGORIES = {};
 
 const allCommands = [
     {
@@ -1312,13 +1447,13 @@ const allCommands = [
             menu += `　　⟦ SYSTEM ONLINE ⟧\n`;
             menu += `◢◤◢◤◢◤◢◤◢◤◢◤◢◤◢◤◢◤◢◤\n\n`;
             menu += `🤖 *${config.BOT_NAME || "Tasmee-Ai-Bot"}*\n`;
-            menu += `⚡ Advanced Neural Assistant — v2.0\n\n`;
+            menu += `⚡ Tasmee Advanced Smart AI Assistant\n\n`;
             menu += `┌─────────────────────\n`;
             menu += `│ 👑 ᴏᴡɴᴇʀ    : ${config.OWNER_NAME || "Tasmee"}\n`;
             menu += `│ 📜 ᴄᴏᴍᴍᴀɴᴅs : ${allCommands.length}\n`;
             menu += `│ ⏱️ ᴜᴘᴛɪᴍᴇ   : ${mins}m ${secs}s\n`;
             menu += `│ ⚙️ ᴍᴏᴅᴇ     : ${config.MODE || "public"}\n`;
-            menu += `│ 🧠 ᴀɪ ᴄᴏʀᴇ  : DeepSeek V4.1 Flash (AgentRouter)\n`;
+            menu += `│ 🧠 ᴀɪ      : Tasmee Advanced Smart AI\n`;
             menu += `│ 📦 ᴘʀᴇғɪx   : "${config.PREFIX || "."}"\n`;
             menu += `│ 📱 ᴏᴡɴᴇʀ    : wa.me/${config.OWNER_NUMBER || "N/A"}\n`;
             menu += `└─────────────────────`;
@@ -1336,7 +1471,7 @@ const allCommands = [
             }
 
             menu += `\n\n◢◤◢◤◢◤◢◤◢◤◢◤◢◤◢◤◢◤◢◤`;
-            menu += `\n🤝 Main 24/7 aapki madad ke liye yahan hoon!`;
+            menu += `\n🤝 Tasmee Advanced Smart AI Assistant — 24/7 aapki madad ke liye!`;
             menu += `\n💬 Har command se pehle *${prefix}* zaroor lagayein (jaise ${prefix}yt, ${prefix}weather).`;
             menu += `\n©️ ᴘᴏᴡᴇʀᴇᴅ ʙʏ ${config.OWNER_NAME || "Tasmee ul Hasnain"}`;
 
@@ -1363,8 +1498,8 @@ const allCommands = [
                 return;
             }
             try {
-                const oggBuffer = await synthesizeSpeech(text);
-                await sock.sendMessage(from, { audio: oggBuffer, mimetype: "audio/ogg; codecs=opus", ptt: true }, { quoted: msg });
+                const speech = await synthesizeSpeech(text);
+                await sock.sendMessage(from, { audio: speech, mimetype: speech.mimetype || "audio/ogg; codecs=opus", ptt: speech.ptt !== false }, { quoted: msg });
             } catch (err) {
                 await sock.sendMessage(from, { text: `❌ TTS failed: ${err.message}` });
             }
@@ -1384,7 +1519,7 @@ const allCommands = [
                 `⚡ *${config.BOT_NAME || "Tasmee-Ai-Bot"}* — ONLINE\n\n` +
                 `🟢 Status: Active & Running\n` +
                 `⏱️ Uptime: ${hrs}h ${mins}m ${secs}s\n` +
-                `🧠 AI Engine: DeepSeek V4.1 Flash (AgentRouter)\n` +
+                `🧠 AI Engine: Tasmee Advanced Smart AI\n` +
                 `💾 Memory: ${memMB} MB\n` +
                 `📦 Node.js: ${process.version}\n` +
                 `🏷️ Version: 2.0 — Advanced\n\n` +
@@ -1996,7 +2131,7 @@ const allCommands = [
     },
     {
         name: "ai",
-        aliases: ["gemini", "gpt", "ask"],
+        aliases: ["ask"],
         description: "Ask the AI a question. Usage: .ai <your question>",
         async execute(sock, { from, args, config, msg }) {
             const question = args.join(" ");
@@ -2027,7 +2162,7 @@ const allCommands = [
                 const { name, history } = memory.getContext(from);
                 // chatWithTools gives the AI a real web_search tool it can call
                 // itself when needed, so skip the blunt proactive regex-search.
-                let systemPrompt = await buildSystemPrompt(config.AI_PERSONA, question, false);
+                let systemPrompt = await buildSystemPrompt(config.AI_PERSONA, question, true);
                 if (name) systemPrompt += `\n\nThe user's name in this chat is "${name}" — you were told this earlier, use it naturally when it fits.`;
 
                 const answer = await chatWithTools(sock, { from, msg, config, systemPrompt, history, question });
@@ -2768,11 +2903,16 @@ const allCommands = [
     {
         name: "pdf",
         aliases: ["pdfask", "pdfqa"],
-        description: "PDF bhejein ya kisi PDF pe reply karke sawal poochein. Usage: .pdf <sawal>",
-        async execute(sock, { from, args, msg }) {
+        description: "PDF bhejein ya kisi PDF pe reply karke sawal poochein; ya naya PDF banane ke liye .pdf <topic> likhein.",
+        async execute(sock, { from, args, msg, config }) {
             const targetMsg = getTargetDocumentMessage(msg);
             if (!targetMsg) {
-                await sock.sendMessage(from, { text: "❌ PDF bhejein ya kisi PDF pe reply karke *.pdf <sawal>* likhein." }, { quoted: msg });
+                const topic = args.join(" ").trim();
+                if (!topic) {
+                    await sock.sendMessage(from, { text: "❌ PDF bhejein ya kisi PDF pe reply karke *.pdf <sawal>* likhein — ya naya PDF banane ke liye *.pdf <topic>* likhein." }, { quoted: msg });
+                    return;
+                }
+                await makePdfFromTopic(sock, { from, msg, config, topic });
                 return;
             }
             if (groq.getKeys().length === 0) return sock.sendMessage(from, { text: "⚠️ API key not set." });
@@ -3360,7 +3500,35 @@ const allCommands = [
             }
         },
     },
+    {
+        name: "makepdf",
+        aliases: ["newpdf", "createpdf", "pdfbanao"],
+        description: "Kisi bhi topic ka naya PDF banata hai. Usage: .makepdf <topic>",
+        async execute(sock, { from, args, msg, config }) {
+            const topic = args.join(" ").trim();
+            if (!topic) {
+                await sock.sendMessage(from, { text: "❓ Kis topic ka PDF banana hai? Example: *.makepdf Pakistan ki history*" }, { quoted: msg });
+                return;
+            }
+            await makePdfFromTopic(sock, { from, msg, config, topic });
+        },
+    },
+    {
+        name: "slides",
+        aliases: ["ppt", "presentation", "slide"],
+        description: "Kisi bhi topic ki PowerPoint slides (.pptx) banata hai. Usage: .slides <topic>",
+        async execute(sock, { from, args, msg, config }) {
+            const topic = args.join(" ").trim();
+            if (!topic) {
+                await sock.sendMessage(from, { text: "❓ Kis topic ki slides banani hain? Example: *.slides Artificial Intelligence*" }, { quoted: msg });
+                return;
+            }
+            await makeSlidesFromTopic(sock, { from, msg, config, topic });
+        },
+    },
 ];
+
+MENU_CATEGORIES["🤖 TASMEE ADVANCED SMART AI"] = allCommands.map((c) => c.name);
 
 module.exports = allCommands;
 module.exports.pendingYt = new Map();

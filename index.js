@@ -21,6 +21,7 @@ const path = require("path");
 const config = require("./config");
 const memory = require("./lib/memory");
 const groq = require("./lib/groq");
+const binaries = require("./lib/binaries");
 
 // ============================================
 // Crash-safety net. Without this, a single unhandled promise rejection
@@ -485,22 +486,18 @@ function getQuotedText(msg) {
 // Returns the answer string, or null if no API key / no answer.
 // ============================================
 async function getAiReply(text, from, sock, msg) {
-    const geminiKey = config.GEMINI_API_KEY || process.env.GEMINI_API_KEY;
     const hasGroqKey = groq.getKeys().length > 0;
-    if (!geminiKey && !hasGroqKey) return null;
+    if (!hasGroqKey) return null;
 
-    // When the AgentRouter tool-calling path will be used below, the AI already
-    // has a real `web_search` tool it can call itself when it decides a
-    // question genuinely needs live info — so we skip the blunt keyword-regex
-    // auto-search here to stop it firing on ordinary chat messages that
-    // happen to contain words like "abhi", "kal", "update", etc. Only the
-    // no-tool-calling paths (Gemini, or AgentRouter without a live sock/msg) still
-    // need this proactive injection since they have no other way to search.
+    // The AgentRouter tool-calling path gives the AI a real `web_search` tool
+    // it calls itself when a question needs live info, so the blunt keyword
+    // auto-search is skipped there. Only the no-tool-calling path (no live
+    // sock/msg) still needs the proactive injection.
     const willUseToolCalling = hasGroqKey && !!sock && !!msg;
 
     const { name, history } = memory.getContext(from);
     const commandsModule = require("./commands");
-    let systemPrompt = await commandsModule.buildSystemPrompt(config.AI_PERSONA || "", text, !willUseToolCalling);
+    let systemPrompt = await commandsModule.buildSystemPrompt(config.AI_PERSONA || "", text, true);
     if (name) systemPrompt += `\n\nThe user's name in this chat is "${name}" — you were told this earlier, use it naturally when it fits.`;
 
     // If this message is a reply to an earlier message (quoted/swipe-reply),
@@ -525,26 +522,6 @@ async function getAiReply(text, from, sock, msg) {
                 history,
                 question: aiInputText,
             });
-        } else if (geminiKey) {
-            const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${geminiKey}`;
-            const controller = new AbortController();
-            setTimeout(() => controller.abort(), 30000);
-            // Gemini's history format: alternating user/model turns.
-            const geminiHistory = history.map((h) => ({
-                role: h.role === "assistant" ? "model" : "user",
-                parts: [{ text: h.content }],
-            }));
-            const response = await fetch(url, {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                    system_instruction: { parts: [{ text: systemPrompt }] },
-                    contents: [...geminiHistory, { role: "user", parts: [{ text: aiInputText }] }],
-                }),
-                signal: controller.signal,
-            });
-            const data = await response.json();
-            answer = data?.candidates?.[0]?.content?.parts?.[0]?.text;
         } else if (hasGroqKey) {
             const data = await groq.groqChatWithFallback({
                 model: (typeof config !== "undefined" && config.DEEPSEEK_MODEL) || "deepseek-v4.1-flash",
@@ -563,7 +540,7 @@ async function getAiReply(text, from, sock, msg) {
 
     // Guard against leaked tool-call syntax slipping through on any path
     // (chatWithTools already sanitizes its own output; this covers the
-    // plain Groq/Gemini no-tool-calling paths above too).
+    // plain no-tool-calling path above too).
     answer = commandsModule.sanitizeAiText(answer);
 
     if (answer) memory.remember(from, text, answer);
@@ -944,8 +921,12 @@ async function startBot() {
                     let sentAsVoice = false;
                     try {
                         const commandsModule = require("./commands");
-                        const oggBuffer = await commandsModule.synthesizeSpeech(answer);
-                        await sock.sendMessage(from, { audio: oggBuffer, mimetype: "audio/ogg; codecs=opus", ptt: true }, { quoted: msg });
+                        const speech = await commandsModule.synthesizeSpeech(answer);
+                        await sock.sendMessage(from, {
+                            audio: speech,
+                            mimetype: speech.mimetype || "audio/ogg; codecs=opus",
+                            ptt: speech.ptt !== false,
+                        }, { quoted: msg });
                         sentAsVoice = true;
                     } catch (err) {
                         console.log("Voice reply synth skipped:", err.message);
@@ -954,6 +935,9 @@ async function startBot() {
                         await sock.sendPresenceUpdate("composing", from).catch(() => {});
                         await sock.sendMessage(from, { text: answer }, { quoted: msg });
                     }
+                    // Transcript ("recording") goes below the voice reply so the
+                    // user can read what was heard even if STT misheard a word.
+                    await sock.sendMessage(from, { text: `🎙️ *Suna:* ${transcript}` }, { quoted: msg }).catch(() => {});
                 }
             } catch (err) {
                 console.log("Voice note handling error:", err.message);
@@ -1087,8 +1071,8 @@ async function startBot() {
                 const consumed = consumePending(pendingTTSRequest, from); // always clears the entry
                 if (consumed && !isUnrelated) {
                     try {
-                        const oggBuffer = await commandList.synthesizeSpeech(text);
-                        await sock.sendMessage(from, { audio: oggBuffer, mimetype: "audio/ogg; codecs=opus", ptt: true }, { quoted: msg });
+                        const speech = await commandList.synthesizeSpeech(text);
+                        await sock.sendMessage(from, { audio: speech, mimetype: speech.mimetype || "audio/ogg; codecs=opus", ptt: speech.ptt !== false }, { quoted: msg });
                     } catch (err) {
                         await sock.sendMessage(from, { text: `❌ Voice note nahi ban saka: ${err.message}` }, { quoted: msg });
                     }
@@ -1463,20 +1447,9 @@ startBot();
 // startup and once a day after that so it never silently goes stale
 // on a long-running server.
 // ============================================
-function updateYtDlp() {
-    // Windows dev boxes: yt-dlp is optional and self-update is skipped.
-    if (process.platform === "win32") return;
-    const { spawn } = require("child_process");
-    const proc = spawn(config.YTDLP_PATH || "/usr/local/bin/yt-dlp", ["-U"]);
-    let out = "";
-    proc.stdout.on("data", (d) => (out += d.toString()));
-    proc.stderr.on("data", (d) => (out += d.toString()));
-    proc.on("close", () => {
-        console.log("🔄 yt-dlp self-update check:", out.trim().split("\n").pop());
-    });
-    proc.on("error", (err) => {
-        console.log("⚠️ yt-dlp self-update skipped:", err.message);
-    });
-}
-updateYtDlp();
-setInterval(updateYtDlp, 24 * 60 * 60 * 1000);
+// yt-dlp: Hostinger has no system binary and no shell, so lib/binaries.js
+// downloads the standalone GitHub release into ./bin on first start, then
+// self-updates once a day. Commands that need yt-dlp also await ensureYtDlp(),
+// so a cold start or a blocked download self-heals on the next attempt.
+binaries.ensureYtDlp().catch(() => {});
+setInterval(() => binaries.updateYtDlp(), 24 * 60 * 60 * 1000).unref();

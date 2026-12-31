@@ -13,15 +13,18 @@
     "stop": "pm2 stop Tasmee-Ai-Bot",
     "restart": "pm2 restart Tasmee-Ai-Bot",
     "logs": "pm2 logs Tasmee-Ai-Bot",
-    "check": "node --check index.js && node --check commands.js && node --check config.js && node --check lib/agentrouter.js && node --check lib/stt.js && node --check lib/memory.js"
+    "check": "node --check index.js && node --check commands.js && node --check config.js && node --check lib/agentrouter.js && node --check lib/stt.js && node --check lib/memory.js && node --check lib/websearch.js && node --check lib/binaries.js && node --check lib/docgen.js"
   },
   "dependencies": {
+    "@ffmpeg-installer/ffmpeg": "^1.1.0",
     "@hapi/boom": "^10.0.1",
     "@whiskeysockets/baileys": "^7.3.1",
     "dotenv": "^18.0.10",
     "pdf-parse": "^2.4.5",
+    "pdfkit": "^0.21.0",
     "pino": "^10.4.0",
     "pm2": "^7.1.4",
+    "pptxgenjs": "^4.0.1",
     "qrcode": "^1.5.4",
     "sharp": "^0.35.6"
   },

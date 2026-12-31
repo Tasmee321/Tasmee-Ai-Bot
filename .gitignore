@@ -155,3 +155,6 @@ data/memory.json
 cookies.txt
 # Local Whisper model cache (downloaded on first voice note)
 data/models/
+
+# Runtime-downloaded binaries (yt-dlp) - fetched on first start, never committed
+bin/
