@@ -17,6 +17,7 @@ const readline = require("readline");
 const pino = require("pino");
 const fs = require("fs");
 const path = require("path");
+const os = require("os");
 
 const config = require("./config");
 const memory = require("./lib/memory");
@@ -1765,8 +1766,161 @@ function pingOnce() {
 setInterval(pingOnce, KEEPALIVE_INTERVAL_MS);
 setTimeout(pingOnce, 15000);
 
+// ============================================
+// Single-instance guard.
+// Hostinger's Node supervisor can leave TWO copies of index.js alive after a
+// deploy. Both read the same SESSION_ID, both open a WhatsApp socket, and each
+// new connect kicks the other — an endless 440 "conflict" reconnect loop and
+// the bot never stays online. Only the lock holder talks to WhatsApp; the
+// other copy stays alive for HTTP health checks and takes over if the leader
+// dies (crash, kill, deploy).
+// ============================================
+const INSTANCE_LOCK = path.join(os.tmpdir(), "tasmee-bot-streamharbortv.lock");
+const INSTANCE_HEARTBEAT_MS = 15000; // leader touches the lock this often
+const INSTANCE_STALE_MS = 90000;     // no touch for this long = hung leader, take over
+
+function readLockPid() {
+    try {
+        const pid = parseInt(fs.readFileSync(INSTANCE_LOCK, "utf-8").trim(), 10);
+        return Number.isFinite(pid) && pid > 0 ? pid : 0;
+    } catch {
+        return 0;
+    }
+}
+
+function pidAlive(pid) {
+    try {
+        process.kill(pid, 0);
+        return true;
+    } catch (e) {
+        return e.code === "EPERM"; // exists but owned by someone else
+    }
+}
+
+// True only when another LIVE process clearly owns the lock.
+function lockHeldByOther() {
+    let stat;
+    try {
+        stat = fs.statSync(INSTANCE_LOCK);
+    } catch {
+        return false;
+    }
+    const pid = readLockPid();
+    if (pid === process.pid) return false;
+    const age = Date.now() - stat.mtimeMs;
+    if (!pid) return age < 10000;        // file just created, owner still writing its pid
+    if (!pidAlive(pid)) return false;    // owner is gone
+    return age <= INSTANCE_STALE_MS;     // alive owner with a fresh heartbeat
+}
+
+function tryAcquireLock() {
+    try {
+        const fd = fs.openSync(INSTANCE_LOCK, "wx"); // atomic: exactly one winner
+        fs.writeSync(fd, String(process.pid));
+        fs.closeSync(fd);
+        return true;
+    } catch (e) {
+        if (e.code !== "EEXIST") return false;
+    }
+    if (lockHeldByOther()) return false;
+    try {
+        fs.unlinkSync(INSTANCE_LOCK); // stale lock from a dead/hung process
+    } catch {}
+    try {
+        const fd = fs.openSync(INSTANCE_LOCK, "wx");
+        fs.writeSync(fd, String(process.pid));
+        fs.closeSync(fd);
+        return true;
+    } catch {
+        return false; // lost the race to the other copy
+    }
+}
+
+let lockHeartbeat = null;
+function startLockHeartbeat() {
+    if (lockHeartbeat) return;
+    lockHeartbeat = setInterval(() => {
+        if (readLockPid() !== process.pid) return;
+        try {
+            const now = new Date();
+            fs.utimesSync(INSTANCE_LOCK, now, now);
+        } catch {}
+    }, INSTANCE_HEARTBEAT_MS);
+    lockHeartbeat.unref();
+}
+
+function releaseLock() {
+    if (readLockPid() === process.pid) {
+        try {
+            fs.unlinkSync(INSTANCE_LOCK);
+        } catch {}
+    }
+}
+process.on("exit", releaseLock);
+
+// Kill leftover copies of this app from an earlier deploy / supervisor
+// double-start. Only plain node processes whose argv points at this app's
+// index.js are touched — never the supervisor, never our parent.
+function killDuplicateAppProcesses() {
+    if (!fs.existsSync("/proc")) return; // Linux only (Hostinger)
+    const self = process.pid;
+    const parent = process.ppid;
+    let entries = [];
+    try {
+        entries = fs.readdirSync("/proc");
+    } catch {
+        return;
+    }
+    for (const name of entries) {
+        if (!/^\d+$/.test(name)) continue;
+        const pid = parseInt(name, 10);
+        if (pid === self || pid === parent) continue;
+        let cmd = "";
+        try {
+            cmd = fs.readFileSync(`/proc/${pid}/cmdline`, "utf-8").replace(/\0/g, " ").trim();
+        } catch {
+            continue;
+        }
+        if (!cmd) continue;
+        const base = path.basename(cmd.split(" ")[0] || "");
+        if (base !== "node" && base !== "nodejs") continue;
+        if (!/bot\.streamharbortv\.com/.test(cmd) || !/index\.js/.test(cmd)) continue;
+        try {
+            process.kill(pid, "SIGTERM");
+            console.log(`🧹 Purana duplicate bot process (pid ${pid}) band kiya — session conflict khatam.`);
+        } catch {}
+    }
+}
+
+let botStarted = false;
+function becomeLeader() {
+    startLockHeartbeat();
+    if (botStarted) return;
+    botStarted = true;
+    killDuplicateAppProcesses();
+    startBot().catch((err) => console.log("❌ Initial startBot failed:", err?.message || err));
+}
+
 console.log(`🚀 Tasmee-Ai-Bot starting | pid=${process.pid} | node=${process.version}`);
-startBot().catch((err) => console.log("❌ Initial startBot failed:", err?.message || err));
+if (tryAcquireLock()) {
+    console.log(`🔒 Instance lock mila (pid ${process.pid}) — WhatsApp connection is process ki.`);
+    becomeLeader();
+} else {
+    console.log(
+        `🔒 Doosra instance (pid ${readLockPid()}) pehle se chal raha hai — ye copy sirf HTTP health check serve karegi, WhatsApp connect nahi karegi.`
+    );
+    const takeover = setInterval(() => {
+        if (botStarted) {
+            clearInterval(takeover);
+            return;
+        }
+        if (tryAcquireLock()) {
+            clearInterval(takeover);
+            console.log(`🔒 Leader gaya — ye process (pid ${process.pid}) ab WhatsApp connect kar raha hai.`);
+            becomeLeader();
+        }
+    }, 5000);
+}
 
 // ============================================
 // Keep yt-dlp itself up to date automatically. YouTube changes its
