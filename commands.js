@@ -1442,9 +1442,28 @@ async function makeSlidesFromTopic(sock, { from, msg, config, topic }) {
     }
 }
 
-// Single AI-only menu: every command lives under one Tasmee AI category
-// (filled right after allCommands is declared, at the bottom of this block).
-const MENU_CATEGORIES = {};
+// Menu categories (old layout restored). Every command is listed by name;
+// any command added later but not listed here is auto-appended under "MORE".
+const MENU_CATEGORIES = {
+    "🤖 AI & SMART": ["ai", "search", "translate", "shayari", "joke", "quote"],
+    "📥 DOWNLOAD": ["yt", "audio", "video", "tiktok", "pinterest", "instagram", "facebook", "twitter", "statusdl", "pdfsearch"],
+    "🎨 MEDIA": ["sticker", "toimg", "tts", "text", "image", "analyze", "imgurl"],
+    "🕌 ISLAMIC": ["prayertimes", "qibla", "hijri", "quran", "hadith", "dua", "tasbeeh", "asmaulhusna", "sehriiftar", "azaan"],
+    "📚 EDUCATION": ["pdf", "pdfsummary", "homework", "ocr"],
+    "📄 DOCUMENTS": ["makepdf", "slides"],
+    "🌦️ LIVE INFO": ["weather", "news", "cricket", "petrol", "gold", "currency", "define"],
+    "🎉 FUN": ["truthordare", "compatibility", "riddle", "poll"],
+    "🛠️ UTILITY": ["qr", "calc", "remind", "clearchat"],
+    "👥 GROUP TOOLS": ["tagall", "kick", "antilink", "antidelete", "antiviewonce", "antibadword"],
+    "👑 OWNER": ["ban", "unban", "banlist", "block", "unblock", "sudo", "delsudo", "listsudo", "mode", "autoread", "broadcast", "restart"],
+    "⚙️ SETTINGS": [
+        "welcome", "goodbye", "setwelcome", "setgoodbye",
+        "editpath", "recording", "autotyping", "online", "autoreact", "anticall",
+        "anticallmsg", "adminaction", "statuslike", "prefix", "botname", "ownername",
+        "ownernumber", "description", "stickername", "settings",
+    ],
+    "🏠 MAIN": ["ping", "help", "alive", "owner", "repo", "developer"],
+};
 
 const allCommands = [
     {
@@ -3554,7 +3573,12 @@ const allCommands = [
     },
 ];
 
-MENU_CATEGORIES["🤖 TASMEE ADVANCED SMART AI"] = allCommands.map((c) => c.name);
+// Fallback: never let a command vanish from the menu if it wasn't categorised.
+{
+    const listed = new Set(Object.values(MENU_CATEGORIES).flat());
+    const leftover = allCommands.map((c) => c.name).filter((n) => !listed.has(n));
+    if (leftover.length) MENU_CATEGORIES["📦 MORE"] = leftover;
+}
 
 module.exports = allCommands;
 module.exports.pendingYt = new Map();
