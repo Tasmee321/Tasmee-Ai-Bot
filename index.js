@@ -319,6 +319,22 @@ const question = (text) => new Promise((resolve) => rl.question(text, resolve));
 // (used for browser-based pairing when there's no interactive terminal) can reach it.
 let sockRef = null;
 let latestQR = null;
+let latestQRAt = 0; // ms timestamp of latestQR — the page shows how fresh the QR is
+
+// Baileys 7.3.1 writes creds.me + creds.pairingCode the moment
+// requestPairingCode() is called (socket.js), long before the phone ever
+// enters the code. creds.registered is only flipped to true once pairing
+// actually completes (messages-recv.js). A QR-linked session keeps
+// registered=false but carries creds.me.id with no pairingCode. So:
+//   registered            -> really linked (pairing-code path finished)
+//   pairingCode pending   -> NOT linked, creds.me.id is provisional
+//   me.id without code    -> linked via QR
+function isCredsLinked(creds) {
+    if (!creds) return false;
+    if (creds.registered) return true;
+    if (creds.pairingCode) return false;
+    return Boolean(creds.me?.id);
+}
 
 // ============================================
 // Reconnect guard — prevents the "reconnect storm" bug where a close
@@ -657,10 +673,24 @@ async function startBotInner() {
         try { stale.ev.removeAllListeners(); } catch {}
         try { stale.end(undefined); } catch {}
     }
+    // Any QR we were showing belonged to the socket we just retired.
+    latestQR = null;
+    latestQRAt = 0;
 
     restoreSessionFromEnv();
 
     const { state, saveCreds } = await useMultiFileAuthState(SESSION_FOLDER);
+    // A socket starting now can never finish a pairing begun on an older one.
+    // If a pending pairingCode survived on disk (408 timeout, restart, crash),
+    // Baileys would treat it as pendingPairing and send a registration node
+    // instead of logging in — no QR is ever emitted and every attempt dies
+    // with 408. Drop the stale provisional creds so this socket emits a fresh QR.
+    if (!state.creds.registered && state.creds.pairingCode) {
+        delete state.creds.pairingCode;
+        delete state.creds.me;
+        await saveCreds();
+        console.log("🧹 Purana pending pairing code clear kiya — fresh QR ready.");
+    }
     const { version } = await fetchLatestBaileysVersion();
 
     const sock = makeWASocket({
@@ -678,10 +708,7 @@ async function startBotInner() {
         }).catch(() => {});
     });
 
-    // Baileys 7.x only sets creds.registered = true on the pairing-code path.
-    // A QR-linked session keeps registered:false but carries creds.me.id, so
-    // either one means this session is already linked.
-    const isLinked = Boolean(sock.authState.creds.registered || sock.authState.creds.me?.id);
+    const isLinked = isCredsLinked(sock.authState.creds);
     if (!isLinked) {
         if (process.stdin.isTTY) {
             const phoneNumber = await question(
@@ -713,6 +740,7 @@ async function startBotInner() {
 
         if (qr) {
             latestQR = qr;
+            latestQRAt = Date.now();
             // Fresh QR means the socket is healthy — don't let repeated
             // 20s QR expiries push the reconnect backoff up to 60s.
             reconnectAttempts = 0;
@@ -724,6 +752,9 @@ async function startBotInner() {
 
         if (connection === "close") {
             isReconnecting = false; // this attempt is over, next startBot() call may proceed
+            // The QR shown so far belongs to this dead socket — never serve it.
+            latestQR = null;
+            latestQRAt = 0;
             const statusCode = new Boom(lastDisconnect?.error)?.output?.statusCode;
             const loggedOut = statusCode === DisconnectReason.loggedOut;
             console.log(
@@ -751,7 +782,7 @@ async function startBotInner() {
             reconnectAttempts++;
             // While still unlinked (QR/pair mode), every close is just the
             // 20s QR timeout — reconnect fast so a fresh QR appears quickly.
-            const stillUnlinked = !(sock.authState.creds.registered || sock.authState.creds.me?.id);
+            const stillUnlinked = !isCredsLinked(sock.authState.creds);
             if (stillUnlinked) reconnectAttempts = 0;
             const delay = stillUnlinked
                 ? 1000
@@ -761,8 +792,16 @@ async function startBotInner() {
         } else if (connection === "open") {
             console.log("✅ Bot successfully connect ho gaya WhatsApp se!");
             latestQR = null;
+            latestQRAt = 0;
             qrLogged = false;
             reconnectAttempts = 0; // connection is healthy again, reset backoff
+            // Pairing finished — the pending code has served its purpose.
+            try {
+                if (sock.authState.creds.pairingCode) {
+                    delete sock.authState.creds.pairingCode;
+                    saveCreds().catch(() => {});
+                }
+            } catch {}
             if (config.ALWAYS_ONLINE === "true" || config.ALWAYS_ONLINE === true) {
                 setInterval(() => {
                     sock.sendPresenceUpdate("available").catch(() => {});
@@ -1537,7 +1576,7 @@ a{color:#58a6ff}
 <h2>Tasmee Advanced Smart AI - WhatsApp Link</h2>
 <img id="qr" alt="QR loading...">
 <div id="msg">QR load ho raha hai...</div>
-<div class="hint">Page khud har 12 second me QR refresh karta hai. WhatsApp &gt; Linked Devices &gt; Link a device se foran scan karo.</div>
+<div class="hint">Page khud har 4 second me QR refresh karta hai. WhatsApp &gt; Linked Devices &gt; Link a device se foran scan karo.</div>
 <div class="hint">QR scan na ho to: <a href="${pairHref}">Pairing code se link karo</a></div>
 <script>
 const TOKEN = ${JSON.stringify(linkToken)};
@@ -1558,8 +1597,8 @@ async function load() {
       img.dataset.url = u;
       img.src = u;
       img.style.display = "block";
-      msg.textContent = "QR fresh hai - abhi scan karo (12s me dobara refresh hoga)";
-      schedule(12000);
+      msg.textContent = "QR fresh hai - abhi scan karo (har 4s me refresh hota hai)";
+      schedule(4000);
     } else {
       const t = await r.text();
       img.style.display = "none";
@@ -1600,13 +1639,20 @@ http.createServer(async (req, res) => {
             res.writeHead(200, { "Content-Type": "text/plain" });
             return res.end("Bot is still starting up, refresh this page in a few seconds.");
         }
-        if (sockRef.authState.creds.registered || sockRef.authState.creds.me?.id) {
+        if (isCredsLinked(sockRef.authState.creds)) {
             res.writeHead(200, { "Content-Type": "text/plain" });
             return res.end("Already linked to WhatsApp. Visit /session to get your SESSION_ID.");
         }
+        if (sockRef.authState.creds.pairingCode) {
+            // Pairing-code flow is live on this socket — no QR until it times out.
+            res.writeHead(200, { "Content-Type": "text/plain" });
+            return res.end("Pairing code active hai. Phone par code enter karo, ya ~60s mein code expire hone par fresh QR khud aa jayega.");
+        }
+        // latestQR is cleared on close/rotation by the socket handlers, so a
+        // present value is always the QR of the socket that is live right now.
         if (!latestQR) {
             res.writeHead(200, { "Content-Type": "text/plain" });
-            return res.end("QR not generated yet, refresh this page in a few seconds.");
+            return res.end("Naya QR ban raha hai, 2 second mein khud aa jayega...");
         }
         try {
             const QRCode = require("qrcode");
@@ -1624,7 +1670,7 @@ http.createServer(async (req, res) => {
             res.writeHead(200, { "Content-Type": "text/plain" });
             return res.end("Bot is still starting up, refresh this page in a few seconds.");
         }
-        if (sockRef.authState.creds.registered || sockRef.authState.creds.me?.id) {
+        if (isCredsLinked(sockRef.authState.creds)) {
             res.writeHead(200, { "Content-Type": "text/plain" });
             return res.end("Already linked to WhatsApp. Visit /session to get your SESSION_ID.");
         }
@@ -1637,6 +1683,9 @@ http.createServer(async (req, res) => {
             }
             console.log(`🔗 Pairing code request | raw=${rawNumber} | normalized=${number}`);
             const code = await sockRef.requestPairingCode(number);
+            // The QR on the page is meaningless while a pairing code is pending.
+            latestQR = null;
+            latestQRAt = 0;
             res.writeHead(200, { "Content-Type": "text/plain" });
             return res.end(
                 `Pairing code for ${number}: ${code}\n\n` +
@@ -1651,7 +1700,7 @@ http.createServer(async (req, res) => {
 
     if (BOOTSTRAP_MODE && url.pathname === "/session") {
         const credsPath = path.join(SESSION_FOLDER, "creds.json");
-        const linked = sockRef && (sockRef.authState.creds.registered || sockRef.authState.creds.me?.id);
+        const linked = sockRef && isCredsLinked(sockRef.authState.creds);
         if (!linked || !fs.existsSync(credsPath)) {
             res.writeHead(200, { "Content-Type": "text/plain" });
             return res.end("Not linked yet. Visit /pair first and complete linking in WhatsApp.");
