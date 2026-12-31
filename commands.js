@@ -407,6 +407,13 @@ function buildYtdlpArgs({ format, outTemplate, wantsVideo, target, useCookies, p
         "--no-check-certificates",
     ];
 
+    // yt-dlp needs to find our bundled ffmpeg for mp3 extraction and for
+    // merging video+audio streams — it is not on PATH on Hostinger.
+    try {
+        const ff = binaries.getFfmpegPath();
+        if (ff && ff !== "ffmpeg") args.push("--ffmpeg-location", path.dirname(ff));
+    } catch {}
+
     if (useCookies) {
         if (hasCookiesFile()) args.push("--cookies", config.COOKIES_PATH || path.join(__dirname, "cookies.txt"));
     }
@@ -417,7 +424,9 @@ function buildYtdlpArgs({ format, outTemplate, wantsVideo, target, useCookies, p
     // kabhi kabhi wo bhi 403/blocked ho jate hain, is liye downloadYt() mein
     // aakhri fallback attempt jaan-boojh kar skipWebClients:false + cookies
     // ke sath web/mweb bhi try karta hai.
-    args.push("--extractor-args", `youtube:player_client=${playerClient || "android,tv"}`);
+    // android_vr is the one client verified (Hostinger runtime log 10:50Z)
+    // to pass YouTube's datacenter bot check without cookies.
+    args.push("--extractor-args", `youtube:player_client=${playerClient || "android_vr"}`);
     if (skipWebClients) {
         args.push("--extractor-args", `youtube:player_skip=web,mweb`);
     }
@@ -573,7 +582,7 @@ async function downloadYt(sock, { from, msg, target, label, wantsVideo, config }
     const jobId = `yt_${Date.now()}_${Math.floor(Math.random() * 10000)}`;
     const tmpDir = os.tmpdir();
     const outTemplate = path.join(tmpDir, `${jobId}.%(ext)s`);
-    const format = wantsVideo ? "best[ext=mp4]/best" : "bestaudio";
+    const format = wantsVideo ? "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best" : "bestaudio/best";
     const videoId = youtube.extractVideoId(target);
 
     await sock.sendMessage(from, { text: `⏳ Downloading *${label}* as ${wantsVideo ? "video" : "audio"}, please wait...` });
@@ -588,6 +597,7 @@ async function downloadYt(sock, { from, msg, target, label, wantsVideo, config }
         attempts.push({ useCookies: true, playerClient: "tv" });
     }
     attempts.push(
+        { useCookies: false, playerClient: "android_vr" },
         { useCookies: false, playerClient: "android" },
         { useCookies: false, playerClient: "tv" },
         { useCookies: false, playerClient: "ios" },

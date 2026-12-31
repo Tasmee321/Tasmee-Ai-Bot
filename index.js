@@ -60,6 +60,25 @@ async function runYtSelfTest() {
                 console.log(`🧪 YT selftest | client ${pc}:`, r.ok ? `OK ${r.out.trim().slice(0, 80)}` : `FAIL ${String(r.detail).replace(/\s+/g, " ").slice(-140)}`);
             }
         }
+        // Real end-to-end download through android_vr (the client that passes
+        // the bot check) — proves whether audio download + ffmpeg works.
+        if (yt) {
+            const stDir = binaries.getExecTmpDir();
+            const stOut = path.join(stDir, "selftest_yt.%(ext)s");
+            const r = await binaries.runCheck(
+                yt.command,
+                [...yt.args, "--no-playlist", "--no-warnings", "--extractor-args", "youtube:player_client=android_vr", "-f", "bestaudio/best", "-x", "--audio-format", "mp3", "--audio-quality", "0", "-o", stOut, "https://www.youtube.com/watch?v=y3RhoAQXJ8I"],
+                150000
+            );
+            let got = "";
+            try {
+                got = fs.readdirSync(stDir).filter((f) => f.startsWith("selftest_yt")).map((f) => `${f}:${fs.statSync(path.join(stDir, f)).size}`).join(",");
+            } catch {}
+            console.log("🧪 YT selftest | android_vr real download:", r.ok ? `OK ${got}` : `FAIL ${String(r.detail).replace(/\s+/g, " ").slice(-220)}`);
+            try {
+                for (const f of fs.readdirSync(stDir)) if (f.startsWith("selftest_yt")) fs.unlinkSync(path.join(stDir, f));
+            } catch {}
+        }
         try {
             const t0 = Date.now();
             const s = await youtube.resolveStreams("y3RhoAQXJ8I");
