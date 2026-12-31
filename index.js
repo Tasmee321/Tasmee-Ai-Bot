@@ -147,6 +147,21 @@ async function runYtSelfTest() {
         } catch (e) {
             console.log("🧪 YT selftest | capture read err:", e.message);
         }
+        // Why is deno's stdout wrapped as {timestamp,level,message}? Probe env + a bare deno eval.
+        try {
+            const sus = Object.keys(process.env).filter((k) => /NODE|DENO|PRELOAD|LOG|SHIM|WRAP|HOST/i.test(k)).join(",");
+            console.log("🧪 YT selftest | env-suspicious:", sus.slice(0, 500));
+            for (const k of ["NODE_OPTIONS", "LD_PRELOAD", "DENO_DIR", "DENO_NO_UPDATE_CHECK", "DENO_LOG"]) {
+                if (process.env[k]) console.log(`🧪 YT selftest | env ${k}=${String(process.env[k]).slice(0, 200)}`);
+            }
+            const denoBin = path.join(binaries.BIN_DIR, "deno");
+            if (fs.existsSync(denoBin)) {
+                const dr = await binaries.runCheck(denoBin, ["eval", "console.log(JSON.stringify({type:'result',probe:1}))"], 15000);
+                console.log("🧪 YT selftest | deno eval out:", JSON.stringify(String(dr.out).slice(0, 300)), "err:", JSON.stringify(String(dr.err).slice(0, 200)));
+            }
+        } catch (e) {
+            console.log("🧪 YT selftest | env probe err:", e.message);
+        }
     } catch (e) {
         console.log("🧪 YT selftest error:", e.message);
     }
