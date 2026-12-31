@@ -33,10 +33,18 @@ async function runYtSelfTest() {
         console.log(`🧪 YT selftest | tmpdir=${binaries.getExecTmpDir()} | platform=${process.platform}`);
         const yt = await binaries.ensureYtDlp();
         console.log("🧪 YT selftest | yt-dlp:", yt ? `${yt.command} ${yt.args.join(" ")}` : "UNAVAILABLE");
+        // Real downloads pass --cookies when cookies.txt exists (see
+        // buildYtdlpArgs in commands.js). Mirror that here so the selftest
+        // tells the truth about cookie-based downloads.
+        const ckPath = config.COOKIES_PATH || path.join(__dirname, "cookies.txt");
+        let ckOk = false;
+        try { ckOk = fs.existsSync(ckPath) && fs.statSync(ckPath).size > 0; } catch {}
+        console.log("🧪 YT selftest | cookies.txt:", ckOk ? `present (${fs.statSync(ckPath).size} bytes)` : "missing");
+        const cArgs = yt && ckOk ? [...yt.args, "--cookies", ckPath] : (yt ? yt.args : []);
         if (yt) {
             const r = await binaries.runCheck(
                 yt.command,
-                [...yt.args, "--simulate", "--no-warnings", "--no-playlist", "--print", "%(title)s | %(format_id)s", "https://www.youtube.com/watch?v=y3RhoAQXJ8I"],
+                [...cArgs, "--simulate", "--no-warnings", "--no-playlist", "--print", "%(title)s | %(format_id)s", "https://www.youtube.com/watch?v=y3RhoAQXJ8I"],
                 45000
             );
             console.log("🧪 YT selftest | yt-dlp simulate:", r.ok ? `OK ${r.out.trim().slice(0, 120)}` : `FAIL ${String(r.detail).slice(0, 300)}`);
@@ -54,7 +62,7 @@ async function runYtSelfTest() {
             for (const pc of clients) {
                 const r = await binaries.runCheck(
                     yt.command,
-                    [...yt.args, "--simulate", "--no-warnings", "--no-playlist", "--extractor-args", `youtube:player_client=${pc}`, "--print", "%(title)s | %(format_id)s", "https://www.youtube.com/watch?v=y3RhoAQXJ8I"],
+                    [...cArgs, "--simulate", "--no-warnings", "--no-playlist", "--extractor-args", `youtube:player_client=${pc}`, "--print", "%(title)s | %(format_id)s", "https://www.youtube.com/watch?v=y3RhoAQXJ8I"],
                     30000
                 );
                 console.log(`🧪 YT selftest | client ${pc}:`, r.ok ? `OK ${r.out.trim().slice(0, 80)}` : `FAIL ${String(r.detail).replace(/\s+/g, " ").slice(-140)}`);
@@ -67,14 +75,14 @@ async function runYtSelfTest() {
             const stOut = path.join(stDir, "selftest_yt.%(ext)s");
             const r = await binaries.runCheck(
                 yt.command,
-                [...yt.args, "--no-playlist", "--no-warnings", "--extractor-args", "youtube:player_client=android_vr", "-f", "bestaudio/best", "-x", "--audio-format", "mp3", "--audio-quality", "0", "-o", stOut, "https://www.youtube.com/watch?v=y3RhoAQXJ8I"],
+                [...cArgs, "--no-playlist", "--no-warnings", "--extractor-args", "youtube:player_client=web", "-f", "bestaudio/best", "-x", "--audio-format", "mp3", "--audio-quality", "0", "-o", stOut, "https://www.youtube.com/watch?v=y3RhoAQXJ8I"],
                 150000
             );
             let got = "";
             try {
                 got = fs.readdirSync(stDir).filter((f) => f.startsWith("selftest_yt")).map((f) => `${f}:${fs.statSync(path.join(stDir, f)).size}`).join(",");
             } catch {}
-            console.log("🧪 YT selftest | android_vr real download:", r.ok ? `OK ${got}` : `FAIL ${String(r.detail).replace(/\s+/g, " ").slice(-220)}`);
+            console.log("🧪 YT selftest | cookies web real download:", r.ok ? `OK ${got}` : `FAIL ${String(r.detail).replace(/\s+/g, " ").slice(-220)}`);
             try {
                 for (const f of fs.readdirSync(stDir)) if (f.startsWith("selftest_yt")) fs.unlinkSync(path.join(stDir, f));
             } catch {}
@@ -525,6 +533,33 @@ function materializeCookiesFromEnv() {
     }
 }
 
+// Cookie-Editor JSON export -> Netscape cookies.txt for yt-dlp. Only runs
+// when no cookies.txt / YT_COOKIES is present, so dropping a cookies.json
+// next to index.js is enough to authenticate YouTube downloads.
+function materializeCookiesFromJson() {
+    const dest = config.COOKIES_PATH || path.join(__dirname, "cookies.txt");
+    try {
+        if (fs.existsSync(dest) && fs.statSync(dest).size > 0) return;
+        const src = path.join(__dirname, "cookies.json");
+        if (!fs.existsSync(src)) return;
+        const list = JSON.parse(fs.readFileSync(src, "utf-8"));
+        if (!Array.isArray(list) || !list.length) return;
+        const lines = ["# Netscape HTTP Cookie File", "# Generated from cookies.json for yt-dlp", ""];
+        for (const c of list) {
+            if (!c || !c.name || !c.domain) continue;
+            const domain = String(c.domain);
+            const includeSub = domain.startsWith(".") ? "TRUE" : "FALSE";
+            const secure = c.secure ? "TRUE" : "FALSE";
+            const expires = c.session ? 0 : Math.floor(Number(c.expirationDate) || 0);
+            lines.push([domain, includeSub, c.path || "/", secure, expires, c.name, c.value == null ? "" : String(c.value)].join("\t"));
+        }
+        fs.writeFileSync(dest, lines.join("\n") + "\n");
+        console.log(`🍪 cookies.json -> cookies.txt (${list.length} cookies)`);
+    } catch (err) {
+        console.log("❌ Failed to load cookies.json:", err.message);
+    }
+}
+
 // ============================================
 // Azaan reminder scheduler — checks every minute whether it's namaz time
 // for any subscribed chat (.azaan on <city>) and sends a one-time reminder
@@ -878,6 +913,7 @@ async function startBotInner() {
 
     restoreSessionFromEnv();
     materializeCookiesFromEnv();
+    materializeCookiesFromJson();
 
     const { state, saveCreds } = await useMultiFileAuthState(SESSION_FOLDER);
     // A socket starting now can never finish a pairing begun on an older one.

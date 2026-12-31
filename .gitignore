@@ -160,3 +160,5 @@ data/models/
 
 # Runtime-downloaded binaries (yt-dlp) - fetched on first start, never committed
 bin/
+
+cookies.json
