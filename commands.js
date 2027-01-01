@@ -19,6 +19,17 @@ const docgen = require("./lib/docgen");
 const youtube = require("./lib/youtube");
 const tts = require("./lib/tts");
 
+// Remember what the bot itself last delivered in this chat (image, voice,
+// document, download) so a follow-up like "ye kya hai" / "isko dobara bhejo"
+// has a real referent. Best-effort: memory failures never block a send.
+function noteAction(from, type, summary) {
+    try {
+        memory.setLastAction(from, { type, summary: String(summary || "").slice(0, 200) });
+    } catch {
+        // ignore
+    }
+}
+
 // WhatsApp rejects media above ~16MB; leave headroom for container overhead.
 const MAX_WHATSAPP_MEDIA_BYTES = 15.5 * 1024 * 1024;
 
@@ -296,12 +307,16 @@ async function fetchOrGenerateImage(sock, from, msg, prompt) {
             // skip broken image, try the next one
         }
     }
-    if (sentAny) return;
+    if (sentAny) {
+        noteAction(from, "image", prompt);
+        return;
+    }
 
     // Nothing real found — AI generate under the same status line.
     try {
         const buffer = await generateAiImageBuffer(prompt);
         await sock.sendMessage(from, { image: buffer, caption: `🎨 *${prompt}*` }, { quoted: msg });
+        noteAction(from, "image", prompt);
     } catch (err) {
         await sock.sendMessage(from, { text: `❌ Image nahi ban saki: ${err.message}` }, { quoted: msg });
     }
@@ -579,12 +594,16 @@ async function downloadYt(sock, { from, msg, target, label, wantsVideo, config }
         lastErr = new Error("yt-dlp available nahi");
     }
 
-    if (sentViaYtDlp) return { ok: true };
+    if (sentViaYtDlp) {
+        noteAction(from, wantsVideo ? "video" : "audio", `YouTube download: ${label}`);
+        return { ok: true };
+    }
 
     // Fallback: pure-HTTP resolver (InnerTube / Piped / Invidious mirrors).
     if (videoId) {
         try {
             await downloadYtViaHttp(sock, { from, msg, videoId, wantsVideo, label });
+            noteAction(from, wantsVideo ? "video" : "audio", `YouTube download: ${label}`);
             return { ok: true };
         } catch (err) {
             console.log("❌ YT http fallback failed:", err.message);
@@ -1114,11 +1133,13 @@ async function runAiTool(sock, { from, msg, config }, toolName, toolArgs) {
                 await sock.sendPresenceUpdate("recording", from).catch(() => {});
                 const speech = await synthesizeSpeech(toolArgs.text || "");
                 await sock.sendMessage(from, { audio: speech, mimetype: speech.mimetype || "audio/ogg; codecs=opus", ptt: speech.ptt !== false }, { quoted: msg });
+                noteAction(from, "voice", toolArgs.text || "");
                 return DIRECT("Voice note bhej diya.");
             }
             case "stylish_text_image": {
                 const cmd = findCmd("text");
                 if (cmd) await cmd.execute(sock, { from, args: (toolArgs.text || "").split(" "), msg });
+                noteAction(from, "image", "stylish text: " + (toolArgs.text || ""));
                 return DIRECT("Stylish image bhej di.");
             }
             case "get_weather": {
@@ -1728,6 +1749,7 @@ async function makePdfFromTopic(sock, { from, msg, config, topic }) {
             caption: "📄 *" + title + "*",
         }, { quoted: msg });
         console.log(`📄 PDF sent | file=${fileName} | bytes=${buffer.length} | id=${sent?.key?.id || "?"}`);
+        noteAction(from, "document", "PDF: " + title);
         return { ok: true, fileName, bytes: buffer.length, id: sent?.key?.id };
     } catch (err) {
         console.log("❌ PDF banane mein error:", err.message);
@@ -1773,6 +1795,7 @@ async function makeSlidesFromTopic(sock, { from, msg, config, topic }) {
             caption: "📊 *" + title + "* — " + data.slides.length + " slides",
         }, { quoted: msg });
         console.log(`📊 Slides sent | file=${fileName} | bytes=${buffer.length} | id=${sent?.key?.id || "?"}`);
+        noteAction(from, "document", "Slides: " + title);
         return { ok: true, fileName, bytes: buffer.length, id: sent?.key?.id };
     } catch (err) {
         console.log("❌ Slides banane mein error:", err.message);
@@ -1816,6 +1839,7 @@ async function makeWordFromTopic(sock, { from, msg, config, topic }) {
             caption: "📝 *" + title + "*",
         }, { quoted: msg });
         console.log(`📝 Word sent | file=${fileName} | bytes=${buffer.length} | id=${sent?.key?.id || "?"}`);
+        noteAction(from, "document", "Word: " + title);
         return { ok: true, fileName, bytes: buffer.length, id: sent?.key?.id };
     } catch (err) {
         console.log("❌ Word banane mein error:", err.message);
@@ -1877,6 +1901,7 @@ async function convertDocumentFlow(sock, { from, msg, config, target }) {
             caption: `✅ ${fromKind.toUpperCase()} → ${CONVERT_TARGET_LABEL[toKind]}`,
         }, { quoted: msg });
         console.log(`🔄 Converted | ${fromKind}->${toKind} | file=${out.fileName} | bytes=${out.buffer.length} | id=${sent?.key?.id || "?"}`);
+        noteAction(from, "document", "Converted: " + out.fileName);
         return { ok: true, fileName: out.fileName, bytes: out.buffer.length, id: sent?.key?.id };
     } catch (err) {
         console.log("❌ Convert error:", err.message);

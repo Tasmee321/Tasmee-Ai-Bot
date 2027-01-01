@@ -92,7 +92,7 @@ async function runYtSelfTest() {
         }
         // Which yt-dlp player clients pass YouTube's bot check from THIS server IP?
         if (yt) {
-            const clients = ["web", "android_vr", "tv", "ios"];
+            const clients = ["tv", "web", "android", "ios"];
             for (const pc of clients) {
                 const r = await binaries.runCheck(
                     yt.command,
@@ -338,11 +338,25 @@ function isImageRequest(text) {
 // Words that only carry the "make me an image" intent, not the subject.
 const IMAGE_FILLER_WORDS = new Set([
     "image", "img", "photo", "pic", "picture", "tasveer", "wallpaper", "bana", "bnao", "bnado", "bna",
-    "banado", "banao", "generate", "create", "chahiye", "chaiye", "do", "bhejo", "bhej", "dedo", "de",
-    "please", "plz", "mujhe", "mera", "meri", "mujhy", "ek", "aik", "ka", "ki", "ke", "liye", "ai", "se",
-    "kar", "karo", "kro", "aur", "send", "me", "for", "of", "a", "an", "the", "koi", "kuch", "zara", "na",
-    "draw", "make", "want", "need", "i", "to", "ek", "si", "sa", "wala", "wali",
+    "banado", "banao", "bnana", "banwana", "generate", "create", "chahiye", "chaiye", "chahye", "do", "bhejo",
+    "bhej", "dedo", "de", "dijiye", "den", "dein", "please", "plz", "pls", "mujhe", "mjhe", "muje", "mujhay",
+    "mera", "meri", "mere", "mujhy", "ek", "aik", "ik", "ka", "ki", "ke", "ko", "k", "liye", "ai", "se",
+    "kar", "karo", "kro", "krdo", "kardo", "aur", "send", "me", "for", "of", "a", "an", "the", "koi", "kuch",
+    "zara", "na", "draw", "make", "want", "need", "i", "to", "si", "sa", "wala", "wali", "wale", "jaisi",
+    "jaisa", "jaise", "ye", "yeh", "hai", "hain", "hoon", "hun", "ho", "raha", "rahi", "rha", "rhi", "abhi",
 ]);
+// Roman-Urdu subjects -> English, so the regex fallback still searches for
+// something meaningful ("larki ki pic" -> "girl", not "larki").
+const IMAGE_SUBJECT_MAP = {
+    larki: "girl", larkiyan: "girls", larka: "boy", larke: "boys", baccha: "child", bacche: "children",
+    billi: "cat", billiyan: "cats", kutta: "dog", kutte: "dogs", janwar: "animals", phool: "flowers",
+    phoolon: "flowers", gari: "car", gaari: "car", bike: "motorcycle", pahad: "mountains",
+    paharon: "mountains", samundar: "ocean", darya: "river", chand: "moon", suraj: "sun", sitara: "star",
+    sitare: "stars", aasman: "sky", barish: "rain", barf: "snow", ghar: "house", sheher: "city",
+    gaon: "village", bazaar: "market", khana: "food", chai: "tea", cake: "cake", ghori: "horse",
+    sher: "lion", hathi: "elephant", mor: "peacock", titli: "butterfly", machli: "fish", parinda: "bird",
+    parinday: "birds", eid: "Eid", ramzan: "Ramadan", jashn: "celebration", shaadi: "wedding",
+};
 // Pulls the subject out of "mujhe cat ki image bana do" -> "cat". Empty when
 // the message is only the request with no subject, so we ask a follow-up.
 function extractImagePrompt(text) {
@@ -351,7 +365,41 @@ function extractImagePrompt(text) {
         .replace(/[^\p{L}\p{N}\s]/gu, " ")
         .split(/\s+/)
         .filter(Boolean);
-    return words.filter((w) => !IMAGE_FILLER_WORDS.has(w)).join(" ").trim();
+    const kept = words.filter((w) => !IMAGE_FILLER_WORDS.has(w) && w.length > 1);
+    return kept.map((w) => IMAGE_SUBJECT_MAP[w] || w).join(" ").trim();
+}
+
+// Turns a natural image request ("Mjhe ik new year wali picture bna k do",
+// "Larki ki pic bna k do") into ONE short English search/generation prompt
+// using the model itself — the same way a frontier model would rewrite it.
+// Falls back to the cleaned regex subject if the model call fails.
+async function buildImagePrompt(text) {
+    const fallback = extractImagePrompt(text);
+    try {
+        const data = await groq.groqChatWithFallback({
+            model: config.DEEPSEEK_MODEL || "deepseek-v4.1-flash",
+            reasoning_effort: "low",
+            messages: [
+                {
+                    role: "system",
+                    content:
+                        "You rewrite a WhatsApp image request into ONE short English image prompt (max 14 words) for a photo search / image generator. " +
+                        "Keep the exact subject, setting, mood and any details the user asked for. Never add people the user did not ask for. " +
+                        "Output ONLY the prompt text — no quotes, no labels, no explanation.",
+                },
+                { role: "user", content: String(text || "") },
+            ],
+        });
+        const p = String(data?.choices?.[0]?.message?.content || "")
+            .replace(/[\r\n]+/g, " ")
+            .replace(/^[\s"'`*]+|[\s"'`*]+$/g, "")
+            .trim()
+            .slice(0, 160);
+        if (p.length >= 3 && /[a-zA-Z]/.test(p)) return p;
+    } catch (err) {
+        console.log("Image prompt rewrite failed, using regex subject:", err.message);
+    }
+    return fallback;
 }
 
 const WEATHER_TOPIC_REGEX = /\b(mausam|weather|temperature)\b/i;
@@ -834,7 +882,7 @@ async function getAiReply(text, from, sock, msg, opts = {}) {
     // sock/msg) still needs the proactive injection.
     const willUseToolCalling = hasGroqKey && !!sock && !!msg;
 
-    const { name, history } = memory.getContext(from);
+    const { name, history, lastAction } = memory.getContext(from);
     const commandsModule = require("./commands");
     // On the tool-calling path the model runs web_search itself (plus the
     // post-hoc fallback inside chatWithTools), so the blunt keyword-driven
@@ -844,6 +892,14 @@ async function getAiReply(text, from, sock, msg, opts = {}) {
     // so an attached document's own words never trigger a random web search.
     const searchQuestion = opts && opts.searchQuestion !== undefined ? opts.searchQuestion : text;
     let systemPrompt = await commandsModule.buildSystemPrompt(config.AI_PERSONA || "", searchQuestion, !willUseToolCalling);
+    // Latest-message discipline: the model was anchoring on the previous
+    // answer when the new message was short ("?", "Ok", a voice transcript)
+    // — so it looked like the bot replied to the old chat. Make the newest
+    // message the only thing it answers; history is background only.
+    systemPrompt += `\n\nLATEST MESSAGE RULE (highest priority): You are answering ONLY the user's newest message — the last user turn of this request. Earlier turns in this conversation are background context, not the question. Never re-answer, continue or repeat an earlier question, and never assume the newest message is about the previous topic unless it clearly refers to it. If the newest message is just "?", "Ok", "hmm" or similar, respond to that literally (ask what they mean) instead of continuing the old topic.`;
+    if (lastAction && lastAction.summary) {
+        systemPrompt += `\n\nThe last thing you (the assistant) actually sent in this chat a moment ago: [${lastAction.type}] "${lastAction.summary}". If the user now says "ye kya hai", "ye kya bheja", "isko", "isay", "yeh wala" or similar, they are talking about THIS.`;
+    }
     if (name) systemPrompt += `\n\nThe user's name in this chat is "${name}" — you were told this earlier, use it naturally when it fits.`;
     // Auto-learn: style profile + past corrections for this chat (bounded).
     try {
@@ -865,6 +921,12 @@ async function getAiReply(text, from, sock, msg, opts = {}) {
         systemPrompt += `\n\nThe user is replying directly to an earlier message in the chat. That earlier (quoted) message said: "${quotedText}"\nUse it as context to understand what the user's new message is referring to.`;
     }
     const aiInputText = quotedText ? `[Reply to: "${quotedText}"]\n${text}` : text;
+    // Only the last 4 exchanges go to the model: a long tail of older turns
+    // is what made short follow-ups get answered with the previous topic.
+    const recentHistory = (Array.isArray(history) ? history : [])
+        .filter((m) => m && typeof m.content === "string" && m.content.trim())
+        .slice(-8);
+    console.log(`🧠 AI reply | latest="${String(text || "").replace(/\s+/g, " ").slice(0, 90)}" | history=${recentHistory.length} | lastAction=${lastAction ? lastAction.type : "none"}`);
 
     // Quoted screenshot / image: the model must actually SEE it.
     if (quotedCtx?.image) {
@@ -895,7 +957,7 @@ async function getAiReply(text, from, sock, msg, opts = {}) {
                 msg,
                 config,
                 systemPrompt,
-                history,
+                history: recentHistory,
                 question: aiInputText,
             });
         } else if (hasGroqKey) {
@@ -903,7 +965,7 @@ async function getAiReply(text, from, sock, msg, opts = {}) {
                 model: (typeof config !== "undefined" && config.DEEPSEEK_MODEL) || "deepseek-v4.1-flash",
                 messages: [
                     { role: "system", content: systemPrompt || "You are a helpful assistant." },
-                    ...history,
+                    ...recentHistory,
                     { role: "user", content: aiInputText },
                 ],
             });
@@ -1148,6 +1210,12 @@ async function startBotInner() {
     // arrived, while different chats still run fully in parallel.
     // ============================================
     const chatMessageQueues = new Map();
+    // Monotonic per-chat counter of INCOMING messages. A handler whose seq is
+    // older than the latest incoming message is "stale": the user has already
+    // moved on, so its late answer must not be sent. This is what made a slow
+    // voice/PDF job's reply land after a newer message and look like the bot
+    // was answering the previous chat.
+    const chatLatestSeq = new Map();
 
     sock.ev.on("messages.upsert", ({ messages }) => {
         if (sockRef !== sock) return; // stale socket — the live one handles messages
@@ -1155,9 +1223,14 @@ async function startBotInner() {
         if (!msg.message) return;
 
         const from = msg.key.remoteJid;
+        let seq = chatLatestSeq.get(from) || 0;
+        if (!msg.key.fromMe) {
+            seq += 1;
+            chatLatestSeq.set(from, seq);
+        }
         const previous = chatMessageQueues.get(from) || Promise.resolve();
         const current = previous
-            .then(() => handleIncomingMessage(msg))
+            .then(() => handleIncomingMessage(msg, seq))
             .catch((err) => console.log("❌ Message handler error:", err.message))
             .finally(() => {
                 // Avoid an ever-growing Map: only clear the slot if nothing
@@ -1167,8 +1240,12 @@ async function startBotInner() {
         chatMessageQueues.set(from, current);
     });
 
-    async function handleIncomingMessage(msg) {
+    async function handleIncomingMessage(msg, seq) {
         const from = msg.key.remoteJid;
+        // True once a newer incoming message from this chat has arrived.
+        // Checked right before sending an AI/voice answer so a slow answer
+        // for an older message never lands on top of a newer conversation.
+        const isStale = () => !msg.key.fromMe && (chatLatestSeq.get(from) || 0) > (seq || 0);
 
         // 🔍 DEBUG LOG — remove this once everything is confirmed working
         const debugText =
@@ -1365,6 +1442,10 @@ async function startBotInner() {
 
                 const answer = await getAiReply(transcript, from, sock, msg);
                 if (answer) {
+                    if (isStale()) {
+                        console.log(`⏭️ Voice reply skipped (stale) | from=${from} | newer message already queued | heard="${String(transcript).slice(0, 60)}"`);
+                        return;
+                    }
                     // Voice in -> voice out. Speak only a cleaned, length-capped
                     // version of the answer (no markdown/links/bullets read
                     // aloud). If it was cut short, the full answer follows as
@@ -1392,6 +1473,7 @@ async function startBotInner() {
                     // Transcript ("recording") goes below the voice reply so the
                     // user can read what was heard even if STT misheard a word.
                     await sock.sendMessage(from, { text: `🎙️ *Suna:* ${transcript}` }, { quoted: msg }).catch(() => {});
+                    memory.setLastAction(from, { type: "voice", summary: String(answer).slice(0, 200) });
                 }
             } catch (err) {
                 console.log("Voice note handling error:", err.message);
@@ -1798,11 +1880,15 @@ async function startBotInner() {
             // ask what kind of image, then actually generate it (handled by
             // the pendingImg check above).
             if (canConverse && !msg.key.fromMe && text.trim() && isImageRequest(text)) {
-                const imagePrompt = extractImagePrompt(text);
-                if (imagePrompt.length >= 2) {
-                    // Subject already given ("cat ki image bana do") — make it
-                    // right away instead of asking "kis cheez ki image?".
-                    await commandList.fetchOrGenerateImage(sock, from, msg, imagePrompt);
+                const subject = extractImagePrompt(text);
+                if (subject.length >= 2) {
+                    // Subject already given ("cat ki image bana do") — let the
+                    // model rewrite the whole request into a clean English
+                    // prompt (so "new year wali picture" doesn't turn into
+                    // "new year" + a random girl photo), then send it.
+                    const imagePrompt = await buildImagePrompt(text);
+                    await commandList.fetchOrGenerateImage(sock, from, msg, imagePrompt || subject);
+                    memory.setLastAction(from, { type: "image", summary: imagePrompt || subject });
                     return;
                 }
                 commandList.pendingImage.set(from, Date.now());
@@ -1848,9 +1934,14 @@ async function startBotInner() {
 
                 const answer = await getAiReply(text, from, sock, msg);
                 if (answer) {
+                    if (isStale()) {
+                        console.log(`⏭️ AI reply skipped (stale) | from=${from} | newer message already queued | was answering="${String(text).slice(0, 60)}"`);
+                        return;
+                    }
                     await sock.sendPresenceUpdate("composing", from).catch(() => {});
                     await new Promise((r) => setTimeout(r, 800));
                     await sock.sendMessage(from, { text: answer }, { quoted: msg });
+                    memory.setLastAction(from, { type: "text", summary: String(answer).slice(0, 200) });
                 }
             }
             return;
