@@ -24,6 +24,20 @@ const memory = require("./lib/memory");
 const groq = require("./lib/groq");
 const binaries = require("./lib/binaries");
 
+// Boot-time diagnostic for the voice-reply engine: runs one real Urdu-script
+// synthesis through Edge neural TTS -> ffmpeg opus so the runtime logs show
+// whether voice replies can be produced on this host (and which engine won).
+async function runTtsSelfTest() {
+    const t0 = Date.now();
+    try {
+        const tts = require("./lib/tts");
+        const buf = await tts.synthesizeSpeech("السلام علیکم، یہ آواز کا ٹیسٹ ہے۔");
+        console.log(`🎙️ TTS selftest | OK | bytes=${buf.length} | mime=${buf.mimetype} | ms=${Date.now() - t0}`);
+    } catch (err) {
+        console.log(`🎙️ TTS selftest | FAIL | ${String(err && err.message || err).slice(0, 300)} | ms=${Date.now() - t0}`);
+    }
+}
+
 // Boot-time diagnostic (runs once after WhatsApp connects): verifies yt-dlp
 // (with the TMPDIR redirect for noexec hosts) and the pure-HTTP YouTube
 // search, logging the outcome so failures are visible in runtime logs.
@@ -1107,6 +1121,10 @@ async function startBotInner() {
             if (!global.__ytSelfTestDone) {
                 global.__ytSelfTestDone = true;
                 runYtSelfTest().catch(() => {});
+            }
+            if (!global.__ttsSelfTestDone) {
+                global.__ttsSelfTestDone = true;
+                runTtsSelfTest().catch(() => {});
             }
             if (!backupIntervalHandle) {
                 // Only ever create ONE recurring backup interval, no matter how
