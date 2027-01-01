@@ -264,6 +264,12 @@ function rememberMessage(key, content) {
 const pendingSongRequest = new Map(); // from -> timestamp
 const pendingTTSRequest = new Map(); // from -> timestamp
 const pendingDocRequest = new Map(); // from -> { kind: "pdf"|"slides", ts }
+
+// How much of a document's extracted text goes to the model in one go.
+// ~24k chars ≈ 6-7k tokens: a whole report/chapter fits, with room left for
+// the system prompt and chat history inside the model's context window.
+const DOC_READ_MAX_CHARS = 24000;
+const QUOTED_DOC_MAX_CHARS = 12000;
 const PENDING_INTENT_TTL = 2 * 60 * 1000; // 2 minutes
 
 function setPending(map, id) {
@@ -770,7 +776,7 @@ async function readQuotedContext(msg, from) {
             if (qKind && qKind !== "doc" && qKind !== "ppt") {
                 const buffer = await downloadMediaMessage(fakeMsg, "buffer", {});
                 const txt = await docgen.extractDocumentText(buffer, qKind);
-                if (txt && txt.trim()) out.text = txt.trim().slice(0, 4000);
+                if (txt && txt.trim()) out.text = txt.trim().slice(0, QUOTED_DOC_MAX_CHARS);
                 out.kind = qKind;
                 console.log(`📄 Quoted ${qKind.toUpperCase()} read | bytes=${buffer.length} | chars=${(out.text || "").length}`);
             }
@@ -804,7 +810,7 @@ function normalizePairNumber(raw) {
 // benefit from per-chat memory (recent history + remembered name).
 // Returns the answer string, or null if no API key / no answer.
 // ============================================
-async function getAiReply(text, from, sock, msg) {
+async function getAiReply(text, from, sock, msg, opts = {}) {
     const hasGroqKey = groq.getKeys().length > 0;
     if (!hasGroqKey) return null;
 
@@ -820,7 +826,10 @@ async function getAiReply(text, from, sock, msg) {
     // post-hoc fallback inside chatWithTools), so the blunt keyword-driven
     // proactive search is only used for the plain no-tools path.
     let answer = null;
-    let systemPrompt = await commandsModule.buildSystemPrompt(config.AI_PERSONA || "", text, !willUseToolCalling);
+    // opts.searchQuestion: short user text to test for live-info keywords,
+    // so an attached document's own words never trigger a random web search.
+    const searchQuestion = opts && opts.searchQuestion !== undefined ? opts.searchQuestion : text;
+    let systemPrompt = await commandsModule.buildSystemPrompt(config.AI_PERSONA || "", searchQuestion, !willUseToolCalling);
     if (name) systemPrompt += `\n\nThe user's name in this chat is "${name}" — you were told this earlier, use it naturally when it fits.`;
     // Auto-learn: style profile + past corrections for this chat (bounded).
     try {
@@ -896,7 +905,9 @@ async function getAiReply(text, from, sock, msg) {
     // plain no-tool-calling path above too).
     answer = commandsModule.sanitizeAiText(answer);
 
-    if (answer) memory.remember(from, text, answer);
+    // opts.memoryText lets callers (document/vision reads) store a short note
+    // in chat history instead of a 20k-char attachment dump.
+    if (answer) memory.remember(from, (opts && opts.memoryText) || text, answer);
     return answer || null;
 }
 
@@ -1395,11 +1406,15 @@ async function startBotInner() {
                 const caption = (imagePart.caption || "").trim();
                 console.log(`🖼️ Image read | from=${from} | mime=${mime} | bytes=${buffer.length}`);
                 const prompt = [
-                    "You are Tasmee Advanced WhatsApp Assistant reading an image sent on WhatsApp.",
-                    "1) If the image contains text (screenshot, document, notice, chat, Urdu/English/Punjabi), transcribe ALL visible text accurately first under 'Text:'.",
-                    "2) Then give a short description of what the image shows under 'Summary:'.",
-                    "Reply in the same language as the user's caption; if there is no caption, reply in Roman Urdu (mix English where natural).",
-                    caption ? `User's caption: "${caption}"` : "",
+                    "You are Tasmee Advanced WhatsApp Assistant. The user sent you this image on WhatsApp and you can see it directly — behave like a frontier multimodal model.",
+                    caption
+                        ? `The user's message with the image: "${caption}"`
+                        : "The user sent this image with no caption.",
+                    "Read ALL text in the image (Urdu, English, Punjabi, numbers — keep the original script) and understand what it shows.",
+                    caption
+                        ? "Answer the user's message directly using what the image shows. If the image contains text that matters for the answer, quote the important lines. Reply in the same language as the user's message (Roman Urdu if it is Roman Urdu)."
+                        : "Reply naturally: say briefly what the image is, then give the important text/details visible in it (transcribe accurately if it is a screenshot or document). Reply in Roman Urdu, mixing English where natural.",
+                    "WhatsApp formatting only: *bold*, bullets with •, short lines. No markdown headings, no tables, no ** double asterisks.",
                 ].filter(Boolean).join("\n");
                 const data = await groq.groqVisionChat(base64, prompt, mime);
                 let answer = data?.choices?.[0]?.message?.content || "";
@@ -1407,6 +1422,7 @@ async function startBotInner() {
                 answer = commandsModule.sanitizeAiText(answer);
                 if (answer) {
                     await sock.sendMessage(from, { text: answer }, { quoted: msg });
+                    memory.remember(from, caption ? `[Image] ${caption}` : "[Image bheji]", answer);
                 } else {
                     await sock.sendMessage(from, { text: "📷 Image mili lekin us se koi text nahi parh saka." }, { quoted: msg });
                 }
@@ -1436,33 +1452,43 @@ async function startBotInner() {
                 const docgen = require("./lib/docgen");
                 const docKind = docgen.detectDocumentKind(plainDocMessage.mimetype, plainDocMessage.fileName);
                 const docName = plainDocMessage.fileName || "document";
-                if (docKind === "doc" || docKind === "ppt") {
+                if (docKind === "doc" || docKind === "ppt" || docKind === "xls") {
+                    const newExt = docKind === "doc" ? ".docx" : docKind === "ppt" ? ".pptx" : ".xlsx";
                     await sock.sendMessage(from, {
-                        text: `📄 *${docName}* purani .doc/.ppt format mein hai — ise Word/PPT mein .docx/.pptx ke tor par save kar ke bhejein, phir main parh sakunga.`,
+                        text: `📄 *${docName}* purane Office format (${docKind === "xls" ? ".xls" : "." + docKind}) mein hai — ise ${newExt} ke tor par save kar ke bhejein, phir main poora parh sakunga.`,
                     }, { quoted: msg }).catch(() => {});
                     return;
                 }
                 if (docKind) {
                     await sock.sendPresenceUpdate("composing", from).catch(() => {});
                     const buffer = await downloadMediaMessage(msg, "buffer", {});
-                    const docText = String(await docgen.extractDocumentText(buffer, docKind) || "").trim();
-                    console.log(`📄 Document read | from=${from} | kind=${docKind} | name=${docName} | bytes=${buffer.length} | chars=${docText.length}`);
-                    if (!docText) {
+                    const fullText = String(await docgen.extractDocumentText(buffer, docKind) || "").trim();
+                    const docText = fullText.slice(0, DOC_READ_MAX_CHARS);
+                    const wasClipped = fullText.length > docText.length;
+                    console.log(`📄 Document read | from=${from} | kind=${docKind} | name=${docName} | bytes=${buffer.length} | chars=${fullText.length} | sent=${docText.length}`);
+                    if (!fullText) {
                         await sock.sendMessage(from, {
-                            text: `📄 *${docName}* mil gayi lekin us mein text nahi hai (shayad scanned images hain). Screenshot bhejein to main parh lunga.`,
+                            text: `📄 *${docName}* mil gayi lekin is mein text nahi hai (shayad scanned images wali PDF hai). Is ke pages ka screenshot bhejein to main parh lunga.`,
                         }, { quoted: msg }).catch(() => {});
                         return;
                     }
                     const caption = text.trim();
-                    const clipped = docText.slice(0, 6000);
+                    const kindLabel = docKind === "zip" ? "ZIP archive" : docKind.toUpperCase() + " document";
+                    const clipNote = wasClipped
+                        ? `\n[... ye document ${fullText.length} characters ka hai; yahan pehle ${docText.length} characters diye gaye hain. Agar user poore document ke bare mein pooch raha hai to bata dein ke ye hissa parha gaya hai.]`
+                        : "";
+                    const attachment = `[Attached ${kindLabel}: "${docName}" — extracted text below, ${fullText.length} characters.]\n<document name="${docName}">\n${docText}${clipNote}\n</document>`;
                     const ask = caption
-                        ? `[User ne ye ${docKind.toUpperCase()} document "${docName}" bheja hai. Document ka text:\n"""${clipped}"""\n]\nUser ka sawal/caption: ${caption}`
-                        : `[User ne ye ${docKind.toUpperCase()} document "${docName}" bheja hai. Document ka text:\n"""${clipped}"""\n]\nUser ne koi caption nahi likha. Is document ka chhota summary aur main points Roman Urdu mein dein (agar document English ho to English mein summary de sakte hain).`;
-                    const answer = await getAiReply(ask, from, sock, null);
+                        ? `${attachment}\n\nUser's message: ${caption}\n\nAnswer the user's message directly using the document above — the way a frontier model answers when a file is attached. If the message asks for a summary, summarise; if it asks a question, answer from the document; if it asks to translate/extract/convert the content, do that. Reply in the same language the user wrote in (Roman Urdu stays Roman Urdu). Never say you cannot open or read files — the full text is above.`
+                        : `${attachment}\n\nUser ne koi caption nahi likha — sirf document bheja hai. Respond the way a frontier model does with an attached file: say in one line what this document is, then the key points / main content clearly (sections, important numbers, names, findings), then a short bottom-line summary. Reply in Roman Urdu (English technical terms natural rehne dein) unless the document is English and a English summary reads better. Never say you cannot open or read files — the full text is above.`;
+                    const answer = await getAiReply(ask, from, sock, null, {
+                        memoryText: caption ? `[Document ${docName}] ${caption}` : `[Document ${docName} bheja]`,
+                        searchQuestion: caption || "",
+                    });
                     if (answer) {
                         await sock.sendMessage(from, { text: answer }, { quoted: msg });
                     } else {
-                        await sock.sendMessage(from, { text: `📄 *${docName}* parh liya (${docText.length} characters). Summary generate nahi ho saka.` }, { quoted: msg });
+                        await sock.sendMessage(from, { text: `📄 *${docName}* parh liya (${fullText.length} characters). Is waqt jawab generate nahi ho saka — dobara pooch lein.` }, { quoted: msg });
                     }
                 }
             } catch (err) {

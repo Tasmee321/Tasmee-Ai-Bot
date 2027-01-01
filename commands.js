@@ -1939,8 +1939,12 @@ async function convertDocumentFlow(sock, { from, msg, config, target }) {
     const doc = targetMsg.message.documentMessage || {};
     const fromKind = docgen.detectDocumentKind(doc.mimetype, doc.fileName);
     if (!fromKind) {
-        await sock.sendMessage(from, { text: "❌ Ye document type samajh nahi aaya (sirf PDF, DOCX, PPTX, TXT)." }, { quoted: msg });
+        await sock.sendMessage(from, { text: "❌ Ye document type samajh nahi aaya (sirf PDF, DOCX, PPTX, XLSX, TXT)." }, { quoted: msg });
         return { ok: false, error: "unsupported source" };
+    }
+    if (fromKind === "zip") {
+        await sock.sendMessage(from, { text: "📦 ZIP ko direct convert nahi kiya ja sakta — ZIP ke andar wali PDF/Word/Excel file bhejein, usay convert kar dunga." }, { quoted: msg });
+        return { ok: false, error: "zip not convertible" };
     }
     if (fromKind === toKind) {
         await sock.sendMessage(from, { text: `ℹ️ Ye file pehle se hi ${CONVERT_TARGET_LABEL[toKind]} hai.` }, { quoted: msg });
