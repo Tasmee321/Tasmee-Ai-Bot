@@ -1406,10 +1406,93 @@ function parseMalformedToolCall(text) {
 // return null (the caller treats that as "no answer" — safer to send
 // nothing than to send broken tags/attributes).
 const LEAKED_TOOL_TAG_REGEX = /<\/?[a-z_]+[\s>]/i;
+
+// DeepSeek-family models sometimes print their native tool-call syntax as
+// plain text instead of structured tool_calls. The gateway passed it straight
+// through in production:
+//   <｜｜DSML｜｜ calls><｜｜DSML｜｜ invoke name="web_search">...
+// That markup must never reach WhatsApp. We parse the calls out, run them as
+// real tools, and strip every trace of the markup from anything we send.
+const DSML_OPEN = "<[｜|]{1,2}\\s*DSML\\s*[｜|]{1,2}";
+const DSML_INVOKE_SOURCE = `${DSML_OPEN}\\s*invoke\\s+name="([^"]+)"[^>]*>([\\s\\S]*?)<\\/[｜|]{1,2}\\s*DSML\\s*[｜|]{1,2}\\s*invoke>`;
+const DSML_PARAM_SOURCE = `${DSML_OPEN}\\s*parameter\\s+name="([^"]+)"[^>]*>([\\s\\S]*?)<\\/[｜|]{1,2}\\s*DSML\\s*[｜|]{1,2}\\s*parameter>`;
+const DSML_ANY_TAG_REGEX = new RegExp(`<\\/?[｜|]{1,2}\\s*DSML\\s*[｜|]{1,2}[^>]*>`, "gi");
+const DSML_BARE_TOKEN_REGEX = /[｜|]{2}\s*DSML\s*[｜|]{2}/gi;
+
+function parseDsmlToolCalls(text) {
+    if (!text || !/DSML/i.test(String(text))) return [];
+    const calls = [];
+    const invokeRe = new RegExp(DSML_INVOKE_SOURCE, "gi");
+    let m;
+    while ((m = invokeRe.exec(text)) !== null) {
+        const name = String(m[1] || "").trim();
+        if (!KNOWN_TOOL_NAMES.includes(name)) continue;
+        const args = {};
+        const paramRe = new RegExp(DSML_PARAM_SOURCE, "gi");
+        let p;
+        while ((p = paramRe.exec(m[2] || "")) !== null) {
+            const key = String(p[1] || "").trim();
+            let raw = String(p[2] || "").trim();
+            // Strings arrive bare; numbers/booleans/objects arrive as JSON.
+            if (/^[[{"]/.test(raw) || /^-?\d+(\.\d+)?$/.test(raw) || raw === "true" || raw === "false") {
+                try { raw = JSON.parse(raw); } catch { /* keep raw string */ }
+            }
+            if (key) args[key] = raw;
+        }
+        calls.push({ name, args });
+    }
+    return calls;
+}
+
+function stripModelArtifacts(text) {
+    if (!text) return "";
+    let t = String(text);
+    // Full DSML blocks, then an unclosed block running to the end.
+    t = t.replace(new RegExp(`${DSML_OPEN}\\s*calls>[\\s\\S]*?<\\/[｜|]{1,2}\\s*DSML\\s*[｜|]{1,2}\\s*calls>`, "gi"), "");
+    t = t.replace(new RegExp(`${DSML_OPEN}\\s*calls>[\\s\\S]*$`, "i"), "");
+    t = t.replace(DSML_ANY_TAG_REGEX, "");
+    t = t.replace(DSML_BARE_TOKEN_REGEX, "");
+    return t.trim();
+}
+
+// Rewrites model Markdown into WhatsApp's own styling so the reply renders
+// cleanly in the chat: *bold*, _italic_, ~strike~, ```mono```, "• " bullets.
+// WhatsApp has no underline and shows raw **, ##, |, ---, [t](u) as junk.
+function toWhatsAppFormat(input) {
+    if (!input) return input;
+    let t = String(input).replace(/\r\n?/g, "\n");
+    // ## Heading -> *Heading*
+    t = t.replace(/^[ \t]*#{1,6}[ \t]+(.+?)[ \t]*#*[ \t]*$/gm, (_, h) => `*${String(h).replace(/\*/g, "").trim()}*`);
+    // **bold** / __bold__ -> *bold*
+    t = t.replace(/\*\*(?!\s)([^*\n]+?)(?<!\s)\*\*/g, "*$1*");
+    t = t.replace(/__(?!\s)([^_\n]+?)(?<!\s)__/g, "*$1*");
+    // [label](https://url) -> label — https://url
+    t = t.replace(/\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)/g, "$1 — $2");
+    // Markdown table separator rows and | cell | rows
+    t = t.replace(/^[ \t]*\|?[ \t]*:?-{2,}:?[ \t]*(\|[ \t]*:?-{2,}:?[ \t]*)+\|?[ \t]*$/gm, "");
+    t = t.replace(/^[ \t]*\|(.+)\|[ \t]*$/gm, (_, row) => {
+        const cells = String(row).split("|").map((c) => c.trim()).filter((c) => c !== "");
+        if (!cells.length) return "";
+        if (cells.length === 1) return cells[0];
+        return "• " + cells.join(" — ");
+    });
+    // Horizontal rules (---, ***, ___)
+    t = t.replace(/^[ \t]*([-*_])[ \t]*(\1[ \t]*){2,}$/gm, "");
+    // "- item" / "* item" bullets -> "• item"
+    t = t.replace(/^([ \t]*)[-*][ \t]+/gm, "$1• ");
+    // ```lang fence -> plain ``` (WhatsApp monospace)
+    t = t.replace(/^[ \t]*```[a-zA-Z0-9_+-]+[ \t]*$/gm, "```");
+    // Collapse excess blank lines and trailing spaces
+    t = t.replace(/[ \t]+$/gm, "").replace(/\n{3,}/g, "\n\n");
+    return t.trim();
+}
+
 function sanitizeAiText(text) {
     if (!text) return text;
-    if (LEAKED_TOOL_TAG_REGEX.test(text)) return null;
-    return text;
+    const cleaned = stripModelArtifacts(text);
+    if (!cleaned) return null;
+    if (LEAKED_TOOL_TAG_REGEX.test(cleaned)) return null;
+    return toWhatsAppFormat(cleaned);
 }
 
 const AI_MODEL_DEFAULT = "deepseek-v4.1-flash";
@@ -1440,6 +1523,11 @@ async function answerWithLiveSearch({ model, baseMessages, question, draft }) {
     return sanitizeAiText(data.choices?.[0]?.message?.content) || draft;
 }
 
+// Bounded agent loop: the model may call tools (real tool_calls, leaked DSML
+// text or old pseudo-XML text), see the results, and either call more tools or
+// write the final answer. Last round is offered no tools so it must answer.
+const MAX_AI_TOOL_ROUNDS = 4;
+
 async function chatWithTools(sock, { from, msg, config, systemPrompt, history, question }) {
     const model = aiModel(config);
     const baseMessages = [
@@ -1447,54 +1535,95 @@ async function chatWithTools(sock, { from, msg, config, systemPrompt, history, q
         ...history,
         { role: "user", content: question },
     ];
+    const messages = [...baseMessages];
+    let anyToolUsed = false;
 
-    const firstData = await groq.groqChatWithFallback({ model, messages: baseMessages, tools: AI_TOOLS, tool_choice: "auto" });
+    for (let round = 0; round < MAX_AI_TOOL_ROUNDS; round++) {
+        const offerTools = round < MAX_AI_TOOL_ROUNDS - 1;
+        const data = await groq.groqChatWithFallback({
+            model,
+            messages,
+            ...(offerTools ? { tools: AI_TOOLS, tool_choice: "auto" } : {}),
+        });
+        const choiceMsg = data.choices?.[0]?.message || {};
+        const rawContent = choiceMsg.content || "";
+        let toolCalls = Array.isArray(choiceMsg.tool_calls) ? choiceMsg.tool_calls : [];
 
-    const choiceMsg = firstData.choices?.[0]?.message;
-    let toolCalls = choiceMsg?.tool_calls;
-
-    if (!toolCalls || toolCalls.length === 0) {
-        const recovered = parseMalformedToolCall(choiceMsg?.content);
-        if (recovered) {
-            const r = await runAiTool(sock, { from, msg, config }, recovered.name, recovered.args);
-            if (r && typeof r === "object" && r.direct) return null; // already sent to WhatsApp
-            return (r && r.text) || "✅ Ho gaya!";
-        }
-        let content = sanitizeAiText(choiceMsg?.content) || null;
-        // Time-sensitive question but the model answered without searching —
-        // search now and let it rewrite the answer once from fresh results.
-        if (REALTIME_INFO_REGEX.test(question || "")) {
-            try {
-                content = await answerWithLiveSearch({ model, baseMessages, question, draft: content });
-            } catch (err) {
-                console.log("auto web search fallback failed:", err.message);
+        // 1) DeepSeek DSML syntax leaked as text -> recover the real calls.
+        if (!toolCalls.length) {
+            const dsml = parseDsmlToolCalls(rawContent);
+            if (dsml.length) {
+                console.log(`🩹 DSML tool-call text recovered | round=${round} | calls=${dsml.map((c) => c.name).join(",")}`);
+                toolCalls = dsml.map((c, i) => ({
+                    id: `call_dsml_${round}_${i}`,
+                    type: "function",
+                    function: { name: c.name, arguments: JSON.stringify(c.args || {}) },
+                }));
             }
         }
-        return content || "";
+        // 2) Older pseudo-XML leak (e.g. "</function>download_media>{...}").
+        if (!toolCalls.length) {
+            const recovered = parseMalformedToolCall(rawContent);
+            if (recovered) {
+                toolCalls = [{
+                    id: `call_fix_${round}_0`,
+                    type: "function",
+                    function: { name: recovered.name, arguments: JSON.stringify(recovered.args || {}) },
+                }];
+            }
+        }
+
+        if (!toolCalls.length) {
+            let answer = sanitizeAiText(rawContent) || "";
+            // Time-sensitive question, answered without any search — search
+            // now and let the model rewrite once from fresh results.
+            if (!anyToolUsed && REALTIME_INFO_REGEX.test(question || "")) {
+                try {
+                    answer = await answerWithLiveSearch({ model, baseMessages, question, draft: answer });
+                } catch (err) {
+                    console.log("auto web search fallback failed:", err.message);
+                }
+            }
+            if (!answer) return anyToolUsed ? "✅ Ho gaya!" : "";
+            return answer;
+        }
+
+        anyToolUsed = true;
+        const normalizedCalls = toolCalls.map((c, i) => ({
+            id: c.id || `call_${round}_${i}`,
+            type: "function",
+            function: {
+                name: (c.function && c.function.name) || c.name || "",
+                arguments:
+                    typeof (c.function && c.function.arguments) === "string"
+                        ? c.function.arguments
+                        : JSON.stringify((c.function && c.function.arguments) || c.arguments || {}),
+            },
+        }));
+        messages.push({ role: "assistant", content: null, tool_calls: normalizedCalls });
+
+        let directCount = 0;
+        for (const call of normalizedCalls) {
+            let argsObj = {};
+            try { argsObj = JSON.parse(call.function.arguments || "{}"); } catch { /* empty args */ }
+            let r;
+            try {
+                r = await runAiTool(sock, { from, msg, config }, call.function.name, argsObj);
+            } catch (err) {
+                r = `Tool chalane mein error aaya: ${err.message}`;
+            }
+            const isDirect = !!(r && typeof r === "object" && r.direct);
+            if (isDirect) directCount++;
+            const resultText = r && typeof r === "object" ? r.text : String(r || "");
+            messages.push({ tool_call_id: call.id, role: "tool", name: call.function.name, content: resultText });
+        }
+
+        // Every tool already delivered its own WhatsApp message (image, voice,
+        // file, download, weather...) — an extra AI confirmation was the
+        // double-reply bug. Stop here: the user already got the answer.
+        if (directCount === normalizedCalls.length) return null;
     }
-
-    const toolResultMessages = [];
-    let directCount = 0;
-    for (const call of toolCalls) {
-        let argsObj = {};
-        try { argsObj = JSON.parse(call.function.arguments || "{}"); } catch {}
-        const r = await runAiTool(sock, { from, msg, config }, call.function.name, argsObj);
-        const isDirect = !!(r && typeof r === "object" && r.direct);
-        if (isDirect) directCount++;
-        const resultText = r && typeof r === "object" ? r.text : String(r || "");
-        toolResultMessages.push({ tool_call_id: call.id, role: "tool", name: call.function.name, content: resultText });
-    }
-
-    // Every tool already sent its own WhatsApp message (image, voice, file,
-    // download, weather...) — an extra AI confirmation after it was the
-    // double-reply bug. Stop here: the user already got the answer.
-    if (directCount === toolCalls.length) return null;
-
-    const followData = await groq.groqChatWithFallback({
-        model,
-        messages: [...baseMessages, choiceMsg, ...toolResultMessages],
-    });
-    return sanitizeAiText(followData.choices?.[0]?.message?.content) || "✅ Ho gaya!";
+    return "✅ Ho gaya!";
 }
 
 // Fetches an Internet Archive item's file list and finds the actual PDF
