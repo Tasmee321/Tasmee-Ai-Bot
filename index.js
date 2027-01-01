@@ -315,6 +315,25 @@ function isImageRequest(text) {
     return IMAGE_TOPIC_REGEX.test(text) && IMAGE_ACTION_REGEX.test(text);
 }
 
+// Words that only carry the "make me an image" intent, not the subject.
+const IMAGE_FILLER_WORDS = new Set([
+    "image", "img", "photo", "pic", "picture", "tasveer", "wallpaper", "bana", "bnao", "bnado", "bna",
+    "banado", "banao", "generate", "create", "chahiye", "chaiye", "do", "bhejo", "bhej", "dedo", "de",
+    "please", "plz", "mujhe", "mera", "meri", "mujhy", "ek", "aik", "ka", "ki", "ke", "liye", "ai", "se",
+    "kar", "karo", "kro", "aur", "send", "me", "for", "of", "a", "an", "the", "koi", "kuch", "zara", "na",
+    "draw", "make", "want", "need", "i", "to", "ek", "si", "sa", "wala", "wali",
+]);
+// Pulls the subject out of "mujhe cat ki image bana do" -> "cat". Empty when
+// the message is only the request with no subject, so we ask a follow-up.
+function extractImagePrompt(text) {
+    const words = String(text || "")
+        .toLowerCase()
+        .replace(/[^\p{L}\p{N}\s]/gu, " ")
+        .split(/\s+/)
+        .filter(Boolean);
+    return words.filter((w) => !IMAGE_FILLER_WORDS.has(w)).join(" ").trim();
+}
+
 const WEATHER_TOPIC_REGEX = /\b(mausam|weather|temperature)\b/i;
 const WEATHER_QUESTION_REGEX = /\b(kaisa|kesa|kya|how|what|batao|btao|btio)\b/i;
 function isWeatherRequest(text) {
@@ -797,7 +816,11 @@ async function getAiReply(text, from, sock, msg) {
 
     const { name, history } = memory.getContext(from);
     const commandsModule = require("./commands");
-    let systemPrompt = await commandsModule.buildSystemPrompt(config.AI_PERSONA || "", text, true);
+    // On the tool-calling path the model runs web_search itself (plus the
+    // post-hoc fallback inside chatWithTools), so the blunt keyword-driven
+    // proactive search is only used for the plain no-tools path.
+    let answer = null;
+    let systemPrompt = await commandsModule.buildSystemPrompt(config.AI_PERSONA || "", text, !willUseToolCalling);
     if (name) systemPrompt += `\n\nThe user's name in this chat is "${name}" — you were told this earlier, use it naturally when it fits.`;
     // Auto-learn: style profile + past corrections for this chat (bounded).
     try {
@@ -840,7 +863,6 @@ async function getAiReply(text, from, sock, msg) {
         }
     }
 
-    let answer = null;
     try {
         if (hasGroqKey && sock && msg) {
             // AgentRouter path: supports tool-calling, so the AI can actually
@@ -1373,7 +1395,7 @@ async function startBotInner() {
                 const caption = (imagePart.caption || "").trim();
                 console.log(`🖼️ Image read | from=${from} | mime=${mime} | bytes=${buffer.length}`);
                 const prompt = [
-                    "You are Tasmee Advanced Smart AI Assistant reading an image sent on WhatsApp.",
+                    "You are Tasmee Advanced WhatsApp Assistant reading an image sent on WhatsApp.",
                     "1) If the image contains text (screenshot, document, notice, chat, Urdu/English/Punjabi), transcribe ALL visible text accurately first under 'Text:'.",
                     "2) Then give a short description of what the image shows under 'Summary:'.",
                     "Reply in the same language as the user's caption; if there is no caption, reply in Roman Urdu (mix English where natural).",
@@ -1729,6 +1751,13 @@ async function startBotInner() {
             // ask what kind of image, then actually generate it (handled by
             // the pendingImg check above).
             if (canConverse && !msg.key.fromMe && text.trim() && isImageRequest(text)) {
+                const imagePrompt = extractImagePrompt(text);
+                if (imagePrompt.length >= 2) {
+                    // Subject already given ("cat ki image bana do") — make it
+                    // right away instead of asking "kis cheez ki image?".
+                    await commandList.fetchOrGenerateImage(sock, from, msg, imagePrompt);
+                    return;
+                }
                 commandList.pendingImage.set(from, Date.now());
                 setTimeout(() => {
                     const ts = commandList.pendingImage.get(from);
@@ -1923,7 +1952,7 @@ a{color:#58a6ff}
 .hint{margin-top:8px;font-size:13px;opacity:.65;max-width:340px}
 </style></head>
 <body>
-<h2>Tasmee Advanced Smart AI - WhatsApp Link</h2>
+<h2>Tasmee Advanced WhatsApp Assistant</h2>
 <img id="qr" alt="QR loading...">
 <div id="msg">QR load ho raha hai...</div>
 <div class="hint">Page khud har 4 second me QR refresh karta hai. WhatsApp &gt; Linked Devices &gt; Link a device se foran scan karo.</div>

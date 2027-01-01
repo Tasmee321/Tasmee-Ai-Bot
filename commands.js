@@ -264,16 +264,40 @@ function describeWeatherCode(code) {
     return WEATHER_CODES[code] || "Mausam ka data mojood";
 }
 
-// Shared image generator (Pollinations AI — free, no API key). Used by both
-// the .image command and the natural "image bana do" -> "kaisi image?" flow.
+// Shared AI image generator (Pollinations — free, no API key). Returns a
+// Buffer. Tries two variants with a hard timeout so a stuck upstream never
+// leaves the chat hanging forever.
+async function generateAiImageBuffer(prompt) {
+    const seed = Math.floor(Math.random() * 1000000);
+    const variants = [
+        `https://image.pollinations.ai/prompt/${encodeURIComponent(prompt)}?width=1024&height=1024&nologo=true&model=flux&seed=${seed}`,
+        `https://image.pollinations.ai/prompt/${encodeURIComponent(prompt)}?width=1024&height=1024&nologo=true&seed=${seed + 1}`,
+    ];
+    let lastErr = null;
+    for (const url of variants) {
+        const ctl = new AbortController();
+        const timer = setTimeout(() => ctl.abort(), 90000);
+        try {
+            const res = await fetch(url, { signal: ctl.signal });
+            if (!res.ok) throw new Error(`image service status ${res.status}`);
+            const buf = Buffer.from(await res.arrayBuffer());
+            if (buf.length < 1000) throw new Error("image service returned an empty file");
+            return buf;
+        } catch (err) {
+            lastErr = err;
+        } finally {
+            clearTimeout(timer);
+        }
+    }
+    throw lastErr || new Error("image generation failed");
+}
+
+// Used by .image and the natural "image bana do" flow: one status line, then
+// the image (or one error line).
 async function generateAndSendImage(sock, from, msg, prompt) {
-    await sock.sendMessage(from, { text: "🎨 Image bana raha hoon, thoda wait karein..." }, { quoted: msg });
+    await sock.sendMessage(from, { text: `🎨 "${prompt}" ki image bana raha hoon, thoda wait...` }, { quoted: msg });
     try {
-        const seed = Math.floor(Math.random() * 1000000);
-        const url = `https://image.pollinations.ai/prompt/${encodeURIComponent(prompt)}?width=1024&height=1024&nologo=true&seed=${seed}`;
-        const res = await fetch(url);
-        if (!res.ok) throw new Error(`Image service ne error diya (status ${res.status})`);
-        const buffer = Buffer.from(await res.arrayBuffer());
+        const buffer = await generateAiImageBuffer(prompt);
         await sock.sendMessage(from, { image: buffer, caption: `🎨 *${prompt}*` }, { quoted: msg });
     } catch (err) {
         await sock.sendMessage(from, { text: `❌ Image nahi ban saki: ${err.message}` }, { quoted: msg });
@@ -337,10 +361,11 @@ async function searchRealImages(query, max = 4) {
 }
 
 // Main entry point for "I want an image": maximum effort to find and send a
-// REAL photo from the web first. Only if nothing real can be found after
-// trying multiple sources/queries does it fall back to AI generation.
+// REAL photo from the web first. Only if nothing real can be found does it
+// fall back to AI generation. ONE status message for the whole job — the old
+// "searching..." + "no real photo..." + "generating..." chain was spam.
 async function fetchOrGenerateImage(sock, from, msg, prompt) {
-    await sock.sendMessage(from, { text: `🔎 "${prompt}" ki real photo dhoondh raha hoon...` }, { quoted: msg });
+    await sock.sendMessage(from, { text: `🎨 "${prompt}" ki image bana raha hoon, thoda wait...` }, { quoted: msg });
 
     const urls = await searchRealImages(prompt, 3);
     let sentAny = false;
@@ -358,9 +383,13 @@ async function fetchOrGenerateImage(sock, from, msg, prompt) {
     }
     if (sentAny) return;
 
-    // Nothing real found after maximum effort — only now fall back to AI.
-    await sock.sendMessage(from, { text: "📷 Koi real photo nahi mil saki, is liye AI se bana raha hoon..." }, { quoted: msg });
-    await generateAndSendImage(sock, from, msg, prompt);
+    // Nothing real found — AI generate under the same status line.
+    try {
+        const buffer = await generateAiImageBuffer(prompt);
+        await sock.sendMessage(from, { image: buffer, caption: `🎨 *${prompt}*` }, { quoted: msg });
+    } catch (err) {
+        await sock.sendMessage(from, { text: `❌ Image nahi ban saki: ${err.message}` }, { quoted: msg });
+    }
 }
 
 function loadJSON(filePath, fallback) {
@@ -814,7 +843,7 @@ const AI_TOOLS = [
         type: "function",
         function: {
             name: "find_or_generate_image",
-            description: "Find a real photo online for a topic and send it. Only generates an AI image as a last resort if no real photo is found.",
+            description: "Send the user an image: looks for a real photo online first and AI-generates one (Pollinations) if none is found. Call this whenever the user asks for an image, photo, pic, tasveer, wallpaper, drawing, logo or picture of something (e.g. \"cat ki image bana do\", \"draw a sunset\", \"mujhe biryani ki photo bhejo\"). The tool sends the image itself to WhatsApp.",
             parameters: {
                 type: "object",
                 properties: { prompt: { type: "string", description: "What the image should show" } },
@@ -884,7 +913,7 @@ const AI_TOOLS = [
         type: "function",
         function: {
             name: "web_search",
-            description: "Search the live web for a fact-based or time-sensitive question (e.g. today's price, latest news, current status) and answer it.",
+            description: "Search the live internet (Google/Bing/Google News/Wikipedia via SearXNG) and return fresh results as text for you to answer from. ALWAYS call this before answering anything that depends on the outside world or recent events: news, prices (gold, dollar, petrol, crypto, stocks), cricket/football scores, weather, elections, politics, new launches/releases, people, places, products, \"aaj\", \"latest\", \"abhi\", \"kya hua\", or any fact you are not 100% sure about. After calling it, write the final answer yourself in the user's language — never dump raw results.",
             parameters: {
                 type: "object",
                 properties: { query: { type: "string" } },
@@ -1137,6 +1166,10 @@ const DOWNLOAD_DECLINE_REGEX =
 
 // Runs the real command behind an AI tool call and returns a short status
 // string that gets fed back to the AI so it can give a natural closing reply.
+// Tools that already delivered their result straight to WhatsApp return
+// DIRECT(...) so chatWithTools knows not to send a second confirmation text.
+const DIRECT = (text) => ({ direct: true, text });
+
 async function runAiTool(sock, { from, msg, config }, toolName, toolArgs) {
     const findCmd = (name) => allCommands.find((c) => c.name === name);
     try {
@@ -1145,7 +1178,7 @@ async function runAiTool(sock, { from, msg, config }, toolName, toolArgs) {
                 const rawQuery = (toolArgs.query || "").trim();
                 if (!rawQuery || DOWNLOAD_PLACEHOLDER_QUERY_REGEX.test(rawQuery)) {
                     await sock.sendMessage(from, { text: "🎵 Konsa gana ya video chahiye? Naam ya link bhej dein." }, { quoted: msg });
-                    return "Song/video ka naam abhi tak nahi mila — user se poocha, kuch search nahi kiya.";
+                    return DIRECT("Song/video ka naam abhi tak nahi mila — user se poocha, kuch search nahi kiya.");
                 }
                 if (DOWNLOAD_DECLINE_REGEX.test(rawQuery)) {
                     return "User ne mana kar diya (decline) — download cancel, kuch search nahi kiya.";
@@ -1155,107 +1188,117 @@ async function runAiTool(sock, { from, msg, config }, toolName, toolArgs) {
                 if (r && r.ok === false) {
                     return `Download/search FAIL ho gayi — error: ${r.error}. User ko sach batao ke download nahi hua, claim mat karo.`;
                 }
-                return "Download shuru kar diya (ya audio/video poocha gaya).";
+                return DIRECT("Download shuru kar diya (ya audio/video poocha gaya).");
             }
             case "find_or_generate_image": {
                 await fetchOrGenerateImage(sock, from, msg, toolArgs.prompt || "");
-                return "Image dhoondh kar bhej di.";
+                return DIRECT("Image dhoondh kar bhej di.");
             }
             case "text_to_voice": {
                 // Show the "recording audio..." indicator while the voice note is generated.
                 await sock.sendPresenceUpdate("recording", from).catch(() => {});
                 const speech = await synthesizeSpeech(toolArgs.text || "");
                 await sock.sendMessage(from, { audio: speech, mimetype: speech.mimetype || "audio/ogg; codecs=opus", ptt: speech.ptt !== false }, { quoted: msg });
-                return "Voice note bhej diya.";
+                return DIRECT("Voice note bhej diya.");
             }
             case "stylish_text_image": {
                 const cmd = findCmd("text");
                 if (cmd) await cmd.execute(sock, { from, args: (toolArgs.text || "").split(" "), msg });
-                return "Stylish image bhej di.";
+                return DIRECT("Stylish image bhej di.");
             }
             case "get_weather": {
                 const cmd = findCmd("weather");
                 if (cmd) await cmd.execute(sock, { from, args: toolArgs.city ? toolArgs.city.split(" ") : [], msg });
-                return "Weather bhej di.";
+                return DIRECT("Weather bhej di.");
             }
             case "get_news": {
                 const cmd = findCmd("news");
                 if (cmd) await cmd.execute(sock, { from, args: toolArgs.topic ? toolArgs.topic.split(" ") : [], msg });
-                return "News headlines bhej din.";
+                return DIRECT("News headlines bhej din.");
             }
             case "pinterest_images": {
                 const cmd = findCmd("pinterest");
                 if (cmd) await cmd.execute(sock, { from, args: (toolArgs.query || "").split(" "), msg });
-                return "Pinterest images bhej din.";
+                return DIRECT("Pinterest images bhej din.");
             }
             case "web_search": {
-                const cmd = findCmd("search");
-                if (cmd) await cmd.execute(sock, { from, args: (toolArgs.query || "").split(" "), config, msg });
-                return "Web search ka jawab bhej diya.";
+                // No WhatsApp message here on purpose: the results go back to
+                // the model, which writes ONE natural answer in its own words
+                // (like a real model browsing the web), instead of the search
+                // command sending its own separate reply.
+                const q = String(toolArgs.query || "").trim();
+                if (!q) return "Search query khali thi — kuch search nahi hua. User se sawaal poocho.";
+                const results = await webSearch(q, 6);
+                if (!results.length) {
+                    return "\"" + q + "\" ka koi live web result nahi mila. Apni knowledge se sahi jawab do aur batao ke live result nahi mila.";
+                }
+                const stamp = new Date().toISOString();
+                return "Live web search results for \"" + q + "\" (fetched " + stamp + " UTC):\n" +
+                    results.map((r, i) => "[" + (i + 1) + "] " + r.title + "\n" + r.snippet + "\n" + r.url).join("\n");
             }
             case "get_prayer_times": {
                 const cmd = findCmd("prayertimes");
                 if (cmd) await cmd.execute(sock, { from, args: toolArgs.city ? toolArgs.city.split(" ") : [], msg });
-                return "Namaz timings bhej din.";
+                return DIRECT("Namaz timings bhej din.");
             }
             case "get_qibla_direction": {
                 const cmd = findCmd("qibla");
                 if (cmd) await cmd.execute(sock, { from, args: toolArgs.city ? toolArgs.city.split(" ") : [], msg });
-                return "Qibla direction bhej di.";
+                return DIRECT("Qibla direction bhej di.");
             }
             case "get_hijri_date": {
                 const cmd = findCmd("hijri");
                 if (cmd) await cmd.execute(sock, { from, msg });
-                return "Hijri date bhej di.";
+                return DIRECT("Hijri date bhej di.");
             }
             case "get_quran_ayat": {
                 const cmd = findCmd("quran");
                 const args = [toolArgs.surah || "1"];
                 if (toolArgs.ayat) args.push(toolArgs.ayat);
                 if (cmd) await cmd.execute(sock, { from, args, msg });
-                return "Quran info bhej di.";
+                return DIRECT("Quran info bhej di.");
             }
             case "get_hadith": {
                 const cmd = findCmd("hadith");
                 if (cmd) await cmd.execute(sock, { from, args: toolArgs.book ? [toolArgs.book] : [], msg });
-                return "Hadith bhej di.";
+                return DIRECT("Hadith bhej di.");
             }
             case "get_dua": {
                 const cmd = findCmd("dua");
                 if (cmd) await cmd.execute(sock, { from, args: toolArgs.number ? [toolArgs.number] : [], msg });
-                return "Dua bhej di.";
+                return DIRECT("Dua bhej di.");
             }
             case "tasbeeh_counter": {
                 const cmd = findCmd("tasbeeh");
                 const args = toolArgs.action === "reset" ? ["reset"] : [toolArgs.amount || "1"];
                 if (cmd) await cmd.execute(sock, { from, args, msg });
-                return "Tasbeeh count update kar di.";
+                return DIRECT("Tasbeeh count update kar di.");
             }
             case "get_asmaulhusna": {
                 const cmd = findCmd("asmaulhusna");
                 if (cmd) await cmd.execute(sock, { from, args: toolArgs.number ? [toolArgs.number] : [], msg });
-                return "Allah ka naam bhej diya.";
+                return DIRECT("Allah ka naam bhej diya.");
             }
             case "get_sehri_iftar": {
                 const cmd = findCmd("sehriiftar");
                 if (cmd) await cmd.execute(sock, { from, args: toolArgs.city ? toolArgs.city.split(" ") : [], msg });
-                return "Sehri/Iftar timings bhej din.";
+                return DIRECT("Sehri/Iftar timings bhej din.");
             }
             case "set_azaan_reminder": {
                 const cmd = findCmd("azaan");
                 const args = toolArgs.action === "on" ? ["on", ...(toolArgs.city ? toolArgs.city.split(" ") : [])] : ["off"];
                 if (cmd) await cmd.execute(sock, { from, args, msg });
-                return "Azaan reminder update kar diya.";
+                return DIRECT("Azaan reminder update kar diya.");
             }
             case "search_pdf_book": {
                 const cmd = findCmd("pdfsearch");
                 if (cmd) await cmd.execute(sock, { from, args: (toolArgs.query || "").split(" "), msg });
-                return "PDF/book results bhej diye.";
+                return DIRECT("PDF/book results bhej diye.");
             }
             case "solve_homework": {
                 const cmd = findCmd("homework");
                 if (cmd) await cmd.execute(sock, { from, args: (toolArgs.question || "").split(" "), msg });
-                return "Homework solve kar ke bhej diya.";
+                return DIRECT("Homework solve kar ke bhej diya.");
             }
             case "run_bot_command": {
                 const cmdName = (toolArgs.command || "").toLowerCase().trim().replace(/^\./, "");
@@ -1276,30 +1319,30 @@ async function runAiTool(sock, { from, msg, config }, toolName, toolArgs) {
                     config,
                     allCommands,
                 });
-                return `"${cmdName}" command chala diya.`;
+                return DIRECT(`"${cmdName}" command chala diya.`);
             }
             case "make_pdf": {
                 const r = await makePdfFromTopic(sock, { from, msg, config, topic: (toolArgs.topic || toolArgs.query || "").trim() });
                 return r.ok
-                    ? `PDF ban kar bhej diya (${r.fileName}, ${r.bytes} bytes, message id ${r.id || "?"}).`
+                    ? DIRECT(`PDF ban kar bhej diya (${r.fileName}, ${r.bytes} bytes, message id ${r.id || "?"}).`)
                     : `PDF NAHI ban saki — error: ${r.error}. User ko batao ke PDF nahi bana, bana hua claim mat karo.`;
             }
             case "make_slides": {
                 const r = await makeSlidesFromTopic(sock, { from, msg, config, topic: (toolArgs.topic || toolArgs.query || "").trim() });
                 return r.ok
-                    ? `Slides (.pptx) ban kar bhej diye (${r.fileName}, ${r.bytes} bytes, message id ${r.id || "?"}).`
+                    ? DIRECT(`Slides (.pptx) ban kar bhej diye (${r.fileName}, ${r.bytes} bytes, message id ${r.id || "?"}).`)
                     : `Slides NAHI ban sakin — error: ${r.error}. User ko batao ke slides nahi bane, claim mat karo.`;
             }
             case "make_word": {
                 const r = await makeWordFromTopic(sock, { from, msg, config, topic: (toolArgs.topic || toolArgs.query || "").trim() });
                 return r.ok
-                    ? `Word file (.docx) ban kar bhej di (${r.fileName}, ${r.bytes} bytes, message id ${r.id || "?"}).`
+                    ? DIRECT(`Word file (.docx) ban kar bhej di (${r.fileName}, ${r.bytes} bytes, message id ${r.id || "?"}).`)
                     : `Word file NAHI ban saki — error: ${r.error}. User ko batao ke Word file nahi bani, claim mat karo.`;
             }
             case "convert_document": {
                 const r = await convertDocumentFlow(sock, { from, msg, config, target: (toolArgs.format || toolArgs.target || toolArgs.query || "").trim() });
                 return r.ok
-                    ? `Document convert ho kar bhej diya (${r.fileName}, ${r.bytes} bytes, message id ${r.id || "?"}).`
+                    ? DIRECT(`Document convert ho kar bhej diya (${r.fileName}, ${r.bytes} bytes, message id ${r.id || "?"}).`)
                     : `Convert NAHI ho saka — reason: ${r.error}. User ko sach batao, claim mat karo.`;
             }
             default:
@@ -1369,14 +1412,43 @@ function sanitizeAiText(text) {
     return text;
 }
 
+const AI_MODEL_DEFAULT = "deepseek-v4.1-flash";
+function aiModel(config) {
+    return (typeof config !== "undefined" && config.DEEPSEEK_MODEL) || AI_MODEL_DEFAULT;
+}
+
+// Auto web-search fallback: when the model answered a clearly live/outside-
+// world question WITHOUT calling web_search itself, search here and let the
+// model rewrite the answer from fresh results — still one WhatsApp message.
+async function answerWithLiveSearch({ model, baseMessages, question, draft }) {
+    const results = await webSearch(question, 6);
+    if (!results.length) return draft;
+    const context = results.map((r, i) => `[${i + 1}] ${r.title} — ${r.snippet} (${r.url})`).join("\n");
+    const data = await groq.groqChatWithFallback({
+        model,
+        messages: [
+            ...baseMessages,
+            ...(draft ? [{ role: "assistant", content: draft }] : []),
+            {
+                role: "user",
+                content:
+                    `Live web search results (${new Date().toISOString()} UTC):\n${context}\n\n` +
+                    "Ab in results ko use karke user ke pichhle sawaal ka final, accurate aur up-to-date jawab dein — apne alfaz mein, usi language mein jismein user ne poocha. Source ka naam zaroor batayein, aakhir mein 1-2 link. Raw snippets copy na karein.",
+            },
+        ],
+    });
+    return sanitizeAiText(data.choices?.[0]?.message?.content) || draft;
+}
+
 async function chatWithTools(sock, { from, msg, config, systemPrompt, history, question }) {
+    const model = aiModel(config);
     const baseMessages = [
         { role: "system", content: systemPrompt },
         ...history,
         { role: "user", content: question },
     ];
 
-    const firstData = await groq.groqChatWithFallback({ model: (typeof config !== "undefined" && config.DEEPSEEK_MODEL) || "deepseek-v4.1-flash", messages: baseMessages, tools: AI_TOOLS, tool_choice: "auto" });
+    const firstData = await groq.groqChatWithFallback({ model, messages: baseMessages, tools: AI_TOOLS, tool_choice: "auto" });
 
     const choiceMsg = firstData.choices?.[0]?.message;
     let toolCalls = choiceMsg?.tool_calls;
@@ -1384,22 +1456,42 @@ async function chatWithTools(sock, { from, msg, config, systemPrompt, history, q
     if (!toolCalls || toolCalls.length === 0) {
         const recovered = parseMalformedToolCall(choiceMsg?.content);
         if (recovered) {
-            const resultText = await runAiTool(sock, { from, msg, config }, recovered.name, recovered.args);
-            return resultText || "✅ Ho gaya!";
+            const r = await runAiTool(sock, { from, msg, config }, recovered.name, recovered.args);
+            if (r && typeof r === "object" && r.direct) return null; // already sent to WhatsApp
+            return (r && r.text) || "✅ Ho gaya!";
         }
-        return sanitizeAiText(choiceMsg?.content) || null;
+        let content = sanitizeAiText(choiceMsg?.content) || null;
+        // Time-sensitive question but the model answered without searching —
+        // search now and let it rewrite the answer once from fresh results.
+        if (REALTIME_INFO_REGEX.test(question || "")) {
+            try {
+                content = await answerWithLiveSearch({ model, baseMessages, question, draft: content });
+            } catch (err) {
+                console.log("auto web search fallback failed:", err.message);
+            }
+        }
+        return content || "";
     }
 
     const toolResultMessages = [];
+    let directCount = 0;
     for (const call of toolCalls) {
         let argsObj = {};
         try { argsObj = JSON.parse(call.function.arguments || "{}"); } catch {}
-        const resultText = await runAiTool(sock, { from, msg, config }, call.function.name, argsObj);
+        const r = await runAiTool(sock, { from, msg, config }, call.function.name, argsObj);
+        const isDirect = !!(r && typeof r === "object" && r.direct);
+        if (isDirect) directCount++;
+        const resultText = r && typeof r === "object" ? r.text : String(r || "");
         toolResultMessages.push({ tool_call_id: call.id, role: "tool", name: call.function.name, content: resultText });
     }
 
+    // Every tool already sent its own WhatsApp message (image, voice, file,
+    // download, weather...) — an extra AI confirmation after it was the
+    // double-reply bug. Stop here: the user already got the answer.
+    if (directCount === toolCalls.length) return null;
+
     const followData = await groq.groqChatWithFallback({
-        model: (typeof config !== "undefined" && config.DEEPSEEK_MODEL) || "deepseek-v4.1-flash",
+        model,
         messages: [...baseMessages, choiceMsg, ...toolResultMessages],
     });
     return sanitizeAiText(followData.choices?.[0]?.message?.content) || "✅ Ho gaya!";
@@ -1581,7 +1673,7 @@ async function makePdfFromTopic(sock, { from, msg, config, topic }) {
         const body = raw.replace(/^#\s*.+$/m, "").trim();
         const buffer = await docgen.buildPdfBuffer({
             title,
-            subtitle: "Tasmee Advanced Smart AI Assistant · " + getPakistanDateTimeString(),
+            subtitle: "Tasmee Advanced WhatsApp Assistant · " + getPakistanDateTimeString(),
             body,
         });
         const fileName = safeFileStem(title) + ".pdf";
@@ -1626,7 +1718,7 @@ async function makeSlidesFromTopic(sock, { from, msg, config, topic }) {
         const title = String(data.title || topic).slice(0, 90);
         const buffer = await docgen.buildSlidesBuffer({
             title,
-            subtitle: String(data.subtitle || "Tasmee Advanced Smart AI Assistant").slice(0, 120),
+            subtitle: String(data.subtitle || "Tasmee Advanced WhatsApp Assistant").slice(0, 120),
             slides: data.slides.slice(0, 14),
         });
         const fileName = safeFileStem(title) + ".pptx";
@@ -1669,7 +1761,7 @@ async function makeWordFromTopic(sock, { from, msg, config, topic }) {
         const body = raw.replace(/^#\s*.+$/m, "").trim();
         const buffer = await docgen.buildDocxBuffer({
             title,
-            subtitle: "Tasmee Advanced Smart AI Assistant · " + getPakistanDateTimeString(),
+            subtitle: "Tasmee Advanced WhatsApp Assistant · " + getPakistanDateTimeString(),
             body,
         });
         const fileName = safeFileStem(title) + ".docx";
@@ -1795,13 +1887,13 @@ const allCommands = [
             menu += `　　⟦ SYSTEM ONLINE ⟧\n`;
             menu += `◢◤◢◤◢◤◢◤◢◤◢◤◢◤◢◤◢◤◢◤\n\n`;
             menu += `🤖 *${config.BOT_NAME || "Tasmee-Ai-Bot"}*\n`;
-            menu += `⚡ Tasmee Advanced Smart AI Assistant\n\n`;
+            menu += `⚡ Tasmee Advanced WhatsApp Assistant\n\n`;
             menu += `┌─────────────────────\n`;
             menu += `│ 👑 ᴏᴡɴᴇʀ    : ${config.OWNER_NAME || "Tasmee"}\n`;
             menu += `│ 📜 ᴄᴏᴍᴍᴀɴᴅs : ${allCommands.length}\n`;
             menu += `│ ⏱️ ᴜᴘᴛɪᴍᴇ   : ${mins}m ${secs}s\n`;
             menu += `│ ⚙️ ᴍᴏᴅᴇ     : ${config.MODE || "public"}\n`;
-            menu += `│ 🧠 ᴀɪ      : Tasmee Advanced Smart AI\n`;
+            menu += `│ 🧠 ᴀɪ      : Tasmee Advanced WhatsApp Assistant\n`;
             menu += `│ 📦 ᴘʀᴇғɪx   : "${config.PREFIX || "."}"\n`;
             menu += `│ 📱 ᴏᴡɴᴇʀ    : wa.me/${config.OWNER_NUMBER || "N/A"}\n`;
             menu += `└─────────────────────`;
@@ -1819,7 +1911,7 @@ const allCommands = [
             }
 
             menu += `\n\n◢◤◢◤◢◤◢◤◢◤◢◤◢◤◢◤◢◤◢◤`;
-            menu += `\n🤝 Tasmee Advanced Smart AI Assistant — 24/7 aapki madad ke liye!`;
+            menu += `\n🤝 Tasmee Advanced WhatsApp Assistant — 24/7 aapki madad ke liye!`;
             menu += `\n💬 Har command se pehle *${prefix}* zaroor lagayein (jaise ${prefix}yt, ${prefix}weather).`;
             menu += `\n©️ ᴘᴏᴡᴇʀᴇᴅ ʙʏ ${config.OWNER_NAME || "Tasmee ul Hasnain"}`;
 
@@ -1868,7 +1960,7 @@ const allCommands = [
                 `⚡ *${config.BOT_NAME || "Tasmee-Ai-Bot"}* — ONLINE\n\n` +
                 `🟢 Status: Active & Running\n` +
                 `⏱️ Uptime: ${hrs}h ${mins}m ${secs}s\n` +
-                `🧠 AI Engine: Tasmee Advanced Smart AI\n` +
+                `🧠 AI Engine: Tasmee Advanced WhatsApp Assistant\n` +
                 `💾 Memory: ${memMB} MB\n` +
                 `📦 Node.js: ${process.version}\n` +
                 `🏷️ Version: 2.0 — Advanced\n\n` +
@@ -2505,19 +2597,24 @@ const allCommands = [
                 return;
             }
 
-            await sock.sendMessage(from, { text: "🤖 Thinking..." });
+            // Typing indicator instead of a separate "Thinking..." message —
+            // one question, one answer, no extra chatter.
+            await sock.sendPresenceUpdate("composing", from).catch(() => {});
 
             try {
                 const { name, history } = memory.getContext(from);
                 // chatWithTools gives the AI a real web_search tool it can call
                 // itself when needed, so skip the blunt proactive regex-search.
-                let systemPrompt = await buildSystemPrompt(config.AI_PERSONA, question, true);
+                let systemPrompt = await buildSystemPrompt(config.AI_PERSONA, question, false);
                 if (name) systemPrompt += `\n\nThe user's name in this chat is "${name}" — you were told this earlier, use it naturally when it fits.`;
 
                 const answer = await chatWithTools(sock, { from, msg, config, systemPrompt, history, question });
+                // null = a tool already sent its own WhatsApp message (image,
+                // voice, file, download...) — no second confirmation text.
+                if (answer === null) return;
                 if (!answer) throw new Error("Sorry, I couldn't generate a response.");
 
-                await sock.sendMessage(from, { text: `🤖 ${answer}` });
+                await sock.sendMessage(from, { text: answer });
                 memory.remember(from, question, answer);
             } catch (err) {
                 await sock.sendMessage(from, { text: `❌ AI error: ${err.message}` });
