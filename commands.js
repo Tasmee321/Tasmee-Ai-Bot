@@ -17,6 +17,7 @@ const binaries = require("./lib/binaries");
 const { webSearch } = require("./lib/websearch");
 const docgen = require("./lib/docgen");
 const youtube = require("./lib/youtube");
+const tts = require("./lib/tts");
 
 // WhatsApp rejects media above ~16MB; leave headroom for container overhead.
 const MAX_WHATSAPP_MEDIA_BYTES = 15.5 * 1024 * 1024;
@@ -96,96 +97,10 @@ function getYtDlpPath() {
     return binaries.getYtDlpPath();
 }
 
-// Guesses which Google Translate TTS voice to use from the text itself, so
-// a Roman/Urdu-script reply is actually SPOKEN in Urdu, not read out with
-// an English voice (which was the previous hardcoded behavior — the #1
-// reason voice replies sounded wrong for anything non-English).
-// Google's translate_tts endpoint has no dedicated Punjabi voice, so
-// Gurmukhi-script Punjabi falls back to Hindi (closest phonetic match) and
-// Shahmukhi/Roman Punjabi falls back to Urdu — both far closer than English.
-function detectTtsLanguage(text) {
-    if (/[\u0600-\u06FF]/.test(text)) return "ur"; // Urdu / Shahmukhi Punjabi script
-    if (/[\u0A00-\u0A7F]/.test(text)) return "pa"; // Gurmukhi script -> Punjabi voice
-    if (/[\u0900-\u097F]/.test(text)) return "hi"; // Devanagari (Hindi)
-    // Roman Punjabi markers (Pakistani Punjabi words) -> Punjabi voice.
-    const romanPunjabiMarkers =
-        /\b(sat\s*sri\s*akal|ki\s*haal|tuhada|tuhanu|tusi|assi|ohna|kithe|verre|kiven|kiddan|daso|changa|vadiya|bhaji|paaji|puttar|sanuo)\b/i;
-    if (romanPunjabiMarkers.test(text)) return "pa";
-    const romanUrduMarkers =
-        /\b(hai|hy|hoon|hun|ho|kya|chahiye|chaiye|kar|karo|kardo|bhejo|dedo|mujhe|muje|nahi|nai|acha|accha|theek|thik|zaroor|wala|wali|mein|main|ka|ki|ke|se|aap|tum|kaisay|kaisa|kese|kesa)\b/i;
-    if (romanUrduMarkers.test(text)) return "ur";
-    return "en";
-}
-
-// Shared TTS engine — turns text into an .ogg/opus voice-note buffer.
-// Used by the .tts command AND by the automatic "reply to voice notes
-// with voice" feature in index.js, so both stay in sync.
-async function synthesizeSpeech(text, langOverride) {
-    const { spawn } = require("child_process");
-    const os = require("os");
-    const jobId = `tts_${Date.now()}_${Math.floor(Math.random() * 10000)}`;
-    const tmpDir = os.tmpdir();
-    const chunkPaths = [];
-    const lang = langOverride || detectTtsLanguage(text);
-
-    const chunks = text.match(/.{1,180}(?:\s|$)/g)?.map((s) => s.trim()).filter(Boolean) || [text];
-    for (let i = 0; i < chunks.length; i++) {
-        const url = `https://translate.google.com/translate_tts?ie=UTF-8&tl=${lang}&client=tw-ob&q=${encodeURIComponent(chunks[i])}`;
-        const response = await fetch(url, {
-            headers: {
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
-                Referer: "https://translate.google.com/",
-            },
-        });
-        if (!response.ok || !response.headers.get("content-type")?.includes("audio")) {
-            throw new Error(`TTS service did not return valid audio (status ${response.status}).`);
-        }
-        const buf = Buffer.from(await response.arrayBuffer());
-        const chunkPath = path.join(tmpDir, `${jobId}_${i}.mp3`);
-        fs.writeFileSync(chunkPath, buf);
-        chunkPaths.push(chunkPath);
-    }
-    const mergedPath = path.join(tmpDir, `${jobId}_merged.mp3`);
-    const listPath = path.join(tmpDir, `${jobId}_list.txt`);
-    fs.writeFileSync(listPath, chunkPaths.map((p) => `file '${p}'`).join("\n"));
-
-    // ffmpeg merges the chunks and encodes opus for a real PTT bubble. If the
-    // ffmpeg binary is missing on the host, fall back to concatenated mp3
-    // (audio/mpeg) so voice replies still go out instead of failing.
-    try {
-        await new Promise((resolve, reject) => {
-            const proc = spawn(binaries.getFfmpegPath(), ["-y", "-f", "concat", "-safe", "0", "-i", listPath, "-c", "copy", mergedPath]);
-            let stderr = "";
-            proc.stderr.on("data", (d) => (stderr += d.toString()));
-            proc.on("error", (err) => reject(new Error(`ffmpeg failed: ${err.message}`)));
-            proc.on("close", (code) => (code === 0 ? resolve() : reject(new Error(stderr.slice(-300)))));
-        });
-
-        const outPath = path.join(tmpDir, `${jobId}.ogg`);
-        await new Promise((resolve, reject) => {
-            const proc = spawn(binaries.getFfmpegPath(), ["-y", "-i", mergedPath, "-c:a", "libopus", "-ar", "48000", "-ac", "1", outPath]);
-            let stderr = "";
-            proc.stderr.on("data", (d) => (stderr += d.toString()));
-            proc.on("error", (err) => reject(new Error(`ffmpeg failed: ${err.message}`)));
-            proc.on("close", (code) => (code === 0 ? resolve() : reject(new Error(stderr.slice(-300)))));
-        });
-
-        const oggBuffer = fs.readFileSync(outPath);
-        [...chunkPaths, mergedPath, listPath, outPath].forEach((p) => fs.unlink(p, () => {}));
-        oggBuffer.mimetype = "audio/ogg; codecs=opus";
-        oggBuffer.ptt = true;
-        return oggBuffer;
-    } catch (ffmpegErr) {
-        console.log("TTS ffmpeg step failed, sending mp3 instead:", ffmpegErr.message);
-        const mp3 = chunkPaths.length === 1
-            ? fs.readFileSync(chunkPaths[0])
-            : Buffer.concat(chunkPaths.map((p) => fs.readFileSync(p)));
-        [...chunkPaths, mergedPath, listPath].forEach((p) => fs.unlink(p, () => {}));
-        mp3.mimetype = "audio/mpeg";
-        mp3.ptt = false;
-        return mp3;
-    }
-}
+// Natural neural TTS lives in lib/tts.js (Edge neural voices + Roman-Urdu
+// transliteration). Kept under the same local name so the .tts command and
+// the text_to_voice AI tool call it unchanged.
+const synthesizeSpeech = tts.synthesizeSpeech;
 
 // Shared with index.js: hand out the owner's personal number when someone
 // urgently needs to talk to them directly, or asks for it by name.
@@ -4167,6 +4082,7 @@ module.exports.pendingImage = new Map();
 module.exports.downloadYt = downloadYt;
 module.exports.isOwner = isOwner;
 module.exports.synthesizeSpeech = synthesizeSpeech;
+module.exports.prepareVoiceReply = tts.prepareVoiceReply;
 module.exports.startYtFlow = startYtFlow;
 module.exports.searchYoutubeTop5 = searchYoutubeTop5;
 module.exports.generateAndSendImage = generateAndSendImage;

@@ -1347,14 +1347,17 @@ async function startBotInner() {
 
                 const answer = await getAiReply(transcript, from, sock, msg);
                 if (answer) {
-                    // Voice in -> voice out. Synthesize the answer and send it
-                    // as a PTT voice note first; only fall back to text when
-                    // TTS fails (e.g. ffmpeg missing on the host).
+                    // Voice in -> voice out. Speak only a cleaned, length-capped
+                    // version of the answer (no markdown/links/bullets read
+                    // aloud). If it was cut short, the full answer follows as
+                    // text right under the voice note. Fall back to plain text
+                    // when TTS fails (e.g. ffmpeg missing on the host).
+                    const commandsModule = require("./commands");
+                    const { speechText, truncated, fullText } = commandsModule.prepareVoiceReply(answer);
                     await sock.sendPresenceUpdate("recording", from).catch(() => {});
                     let sentAsVoice = false;
                     try {
-                        const commandsModule = require("./commands");
-                        const speech = await commandsModule.synthesizeSpeech(answer);
+                        const speech = await commandsModule.synthesizeSpeech(speechText);
                         await sock.sendMessage(from, {
                             audio: speech,
                             mimetype: speech.mimetype || "audio/ogg; codecs=opus",
@@ -1364,9 +1367,9 @@ async function startBotInner() {
                     } catch (err) {
                         console.log("Voice reply synth skipped:", err.message);
                     }
-                    if (!sentAsVoice) {
+                    if (!sentAsVoice || truncated) {
                         await sock.sendPresenceUpdate("composing", from).catch(() => {});
-                        await sock.sendMessage(from, { text: answer }, { quoted: msg });
+                        await sock.sendMessage(from, { text: fullText || answer }, { quoted: msg });
                     }
                     // Transcript ("recording") goes below the voice reply so the
                     // user can read what was heard even if STT misheard a word.
